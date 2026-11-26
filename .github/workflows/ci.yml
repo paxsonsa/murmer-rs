@@ -92,3 +92,32 @@ jobs:
         with:
           components: rustfmt
       - run: cargo fmt --all -- --check
+
+  # murmer-py is outside the cargo workspace (it is a pyo3 extension built with
+  # maturin), so none of the jobs above touch it. This one builds the extension
+  # and runs the Python tests, which start real clustered nodes on loopback.
+  python:
+    name: Python bindings
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: murmer-py
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: murmer-py
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: cargo fmt -- --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: python -m venv .venv
+      - run: .venv/bin/pip install maturin pytest pytest-asyncio
+      - run: |
+          source .venv/bin/activate
+          maturin develop
+          pytest -q
