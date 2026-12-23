@@ -96,17 +96,12 @@ async def test_handler_calls_actor_on_another_node():
 
 
 async def test_registry_replicates_across_three_nodes():
-    """b and c both join through a. Everyone discovers c's actor.
-
-    Only a, which is directly connected to c, is asserted to reach it. A call
-    from b to c fails today in murmer itself (the Rust cluster tests carry the
-    same caveat), so this test does not cover it.
-    """
+    """b and c both join through a, and are never told about each other."""
     async with cluster("a", "b", "c") as (a, b, c):
         c.start("counter/on-c", Counter())
-        assert await b.wait_for("counter/on-c") is not None
-        remote = await a.wait_for("counter/on-c")
-        assert await remote.where() == c.node_id
+        for system in (a, b):
+            remote = await system.wait_for("counter/on-c")
+            assert await remote.where() == c.node_id
 
 
 async def test_private_actor_stays_on_its_node():
@@ -126,11 +121,7 @@ async def test_concurrent_remote_calls():
 
 
 async def test_calls_to_a_stopped_remote_actor_fail():
-    """The caller gets an error and does not hang.
-
-    The label itself can stay visible on other nodes after a stop. That is a
-    murmer registry issue, so this test only checks that calls fail.
-    """
+    """The caller gets an error and does not hang, and the label goes away."""
     async with cluster("a", "b") as (a, b):
         a.start("counter/main", Counter())
         remote = await b.wait_for("counter/main")
@@ -140,6 +131,11 @@ async def test_calls_to_a_stopped_remote_actor_fail():
             for _ in range(200):
                 await asyncio.wait_for(remote.increment(), timeout=5)
                 await asyncio.sleep(0.02)
+        for _ in range(500):
+            if b.lookup("counter/main") is None:
+                break
+            await asyncio.sleep(0.02)
+        assert b.lookup("counter/main") is None
 
 
 async def test_actors_disappear_when_their_node_leaves():

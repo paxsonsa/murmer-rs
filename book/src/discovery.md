@@ -104,7 +104,7 @@ When running in [clustered mode](./clustering.md), the receptionist automaticall
 </p>
 
 1. A local actor registers with its node's receptionist.
-2. The node broadcasts an `ActorAdd` notification to all connected peers.
+2. The node adds a `Register` operation to its log, and the nodes connected to it pull the change.
 3. Remote nodes register the actor in their local receptionists with a lazy endpoint factory.
 4. When a client looks up the remote actor, the endpoint factory creates a proxy that handles network transport.
 5. If the actor's node fails, all remote registrations are cleaned up automatically.

@@ -25,6 +25,7 @@ let config = ClusterConfig::builder()
     .name("alpha")
     .key_path("/etc/murmer/alpha.key")   // persist the identity here
     .listen("0.0.0.0:7100".parse()?)
+    .advertise("192.168.1.5:7100".parse()?)
     .cookie("my-cluster-secret")
     .build()?;
 ```
@@ -104,6 +105,7 @@ let config = ClusterConfig::builder()
     .name("alpha")
     .key_path("/etc/murmer/alpha.key")
     .listen("0.0.0.0:7100".parse()?)
+    .advertise("192.168.1.5:7100".parse()?)
     .cookie("my-cluster-secret")
     .allowlist("/etc/murmer/allow.txt")   // switch to Enforced mode
     .build()?;
