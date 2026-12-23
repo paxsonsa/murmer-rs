@@ -77,8 +77,9 @@ A few things to know:
 - `cookie` is the shared cluster secret. Every node needs the same one.
 - A node's identity is a key file, `./murmer-node.key` by default. Two nodes that share a key file look like one node to the cluster. Give each node its own `key_path`, or pass `ephemeral_key=True` to get a new identity on every start.
 - `allowlist="path/to/file"` turns on the endpoint id allowlist, the same one the Rust side uses.
+- Nodes connect to each other as they join. If you listen on `0.0.0.0`, pass `advertise="host:port"` with an address the other nodes can reach.
 - `mdns="service-name"` finds peers on the local network without seeds.
-- `visibility="private"` on `start` keeps an actor on its own node. `"public"` also shows it to edge clients.
+- `visibility="private"` on `start` keeps an actor on its own node. `"public"` also shows it to edge clients connected to that node.
 - Registrations take a moment to reach other nodes. Use `await system.wait_for(label)` after joining. `system.lookup(label)` returns `None` until the registration arrives.
 
 ## Async handlers
@@ -143,10 +144,3 @@ Missing from the bindings:
 - `watch`, reception keys, listings, routers and timers.
 - Typed lookups. Every Python actor has the same Rust type, so `lookup` returns whatever is registered under the label.
 - Wheels. You build from source.
-
-Two problems in murmer itself also show up here. Both reproduce with Rust actors:
-
-- A stopped actor stays visible on other nodes. Calls to it fail, but `lookup` keeps returning it. Actors do disappear when their whole node leaves.
-- Calls between two nodes that both joined through the same seed fail. Each of them can talk to the seed.
-
-Both come from `Receptionist::register_remote_from_node` writing a `Register` op into the local oplog. A node then advertises another node's actor as its own.

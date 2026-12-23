@@ -71,6 +71,14 @@ pub struct NodeConnection {
     /// Send control messages to the peer via this channel — a background task
     /// writes them onto the control stream.
     pub control_tx: mpsc::UnboundedSender<ControlMessage>,
+    /// Whether this node opened the connection, as opposed to the peer.
+    pub dialed_by_us: bool,
+}
+
+impl NodeConnection {
+    fn is_open(&self) -> bool {
+        self.connection.close_reason().is_none()
+    }
 }
 
 /// The transport layer: owns the iroh endpoint, accepts incoming connections,
@@ -117,7 +125,7 @@ impl Transport {
     /// connections. The caller (ClusterSystem) processes those in its event loop.
     #[allow(clippy::too_many_arguments)]
     pub async fn bind(
-        identity: NodeIdentity,
+        mut identity: NodeIdentity,
         secret_key: SecretKey,
         cookie: String,
         type_manifest: Vec<String>,
@@ -153,6 +161,19 @@ impl Transport {
             addr = ?endpoint.bound_sockets(),
             "iroh transport bound"
         );
+
+        // Peers dial the port in our identity, so replace a port of 0 with the
+        // one we were given.
+        if identity.port == 0 {
+            let wants_ipv4 = identity.socket_addr().is_ipv4();
+            if let Some(bound) = endpoint
+                .bound_sockets()
+                .into_iter()
+                .find(|addr| addr.is_ipv4() == wants_ipv4)
+            {
+                identity.port = bound.port();
+            }
+        }
 
         let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
         let (connection_events_tx, connection_events_rx) = mpsc::unbounded_channel();
@@ -233,6 +254,11 @@ impl Transport {
     // INTERNAL
     // =========================================================================
 
+    /// This node's identity, with the port it is actually bound to.
+    pub fn identity(&self) -> &NodeIdentity {
+        &self.identity
+    }
+
     fn handshake_payload(&self) -> HandshakePayload {
         HandshakePayload {
             identity: self.identity.clone(),
@@ -290,13 +316,26 @@ impl Transport {
         Ok(())
     }
 
+    /// Whether we hold an open connection to this exact incarnation of a node.
+    async fn is_connected_to(&self, peer: &NodeIdentity) -> bool {
+        self.connections
+            .read()
+            .await
+            .get(&peer.node_id_string())
+            .is_some_and(NodeConnection::is_open)
+    }
+
     /// Incarnation-aware dedup keyed on endpoint id, then insert the connection.
+    ///
+    /// If two nodes dial each other at once, both dials can succeed.
+    /// [`new_connection_wins`] settles which one they keep.
     async fn dedup_and_store(
         &self,
         connection: &Connection,
         remote_identity: &NodeIdentity,
         node_key: &str,
         control_out_tx: &mpsc::UnboundedSender<ControlMessage>,
+        dialed_by_us: bool,
     ) -> Result<(), ClusterError> {
         let mut conns = self.connections.write().await;
 
@@ -304,23 +343,30 @@ impl Transport {
         let stale_key = conns
             .iter()
             .find(|(_, nc)| nc.remote_identity.endpoint_id == remote_identity.endpoint_id)
-            .map(|(key, nc)| (key.clone(), nc.remote_identity.incarnation));
+            .map(|(key, nc)| {
+                let replace = !nc.is_open()
+                    || new_connection_wins(
+                        nc.dialed_by_us,
+                        dialed_by_us,
+                        self.identity.endpoint_id < remote_identity.endpoint_id,
+                    );
+                (key.clone(), nc.remote_identity.incarnation, replace)
+            });
 
-        if let Some((existing_key, existing_nid)) = stale_key {
-            if existing_nid == remote_identity.incarnation {
+        if let Some((existing_key, existing_nid, replace)) = stale_key {
+            if existing_nid == remote_identity.incarnation && !replace {
                 connection.close(VarInt::from_u32(0), b"duplicate connection");
                 return Err(ClusterError::Transport(format!(
                     "already connected to {} (same incarnation)",
                     remote_identity.endpoint_id
                 )));
             }
-            // Different incarnation — node restarted. Tear down the old one.
+            // The node restarted, the old connection died, or it lost the
+            // tie-break above. Tear down the old one.
             if let Some(old) = conns.remove(&existing_key) {
-                old.connection
-                    .close(VarInt::from_u32(0), b"stale incarnation");
+                old.connection.close(VarInt::from_u32(0), b"replaced");
                 tracing::info!(
-                    "Replaced stale connection {existing_key} (nid {existing_nid}) with new \
-                     incarnation (nid {})",
+                    "Replaced connection {existing_key} (nid {existing_nid}) with a new one (nid {})",
                     remote_identity.incarnation
                 );
                 instrument::connection_closed();
@@ -336,6 +382,7 @@ impl Transport {
                 connection: connection.clone(),
                 remote_identity: remote_identity.clone(),
                 control_tx: control_out_tx.clone(),
+                dialed_by_us,
             },
         );
         Ok(())
@@ -420,6 +467,15 @@ impl Transport {
         // Validate against the authenticated key (expected == actual for inbound).
         self.validate_handshake(&connection, &peer_handshake, remote_id)?;
 
+        // Turn away a duplicate before answering its handshake. The dialer only
+        // keeps a connection we answered, so it can't end up with one we dropped.
+        if self.is_connected_to(&peer_handshake.identity).await {
+            connection.close(VarInt::from_u32(0), b"duplicate connection");
+            return Err(ClusterError::Transport(format!(
+                "already connected to {remote_id} (same incarnation)"
+            )));
+        }
+
         // Send our handshake response.
         let frame = framing::encode_message(&ControlMessage::Handshake(self.handshake_payload()))
             .map_err(ClusterError::Serialization)?;
@@ -437,8 +493,14 @@ impl Transport {
             self.shutdown.clone(),
         ));
 
-        self.dedup_and_store(&connection, &remote_identity, &node_key, &control_out_tx)
-            .await?;
+        self.dedup_and_store(
+            &connection,
+            &remote_identity,
+            &node_key,
+            &control_out_tx,
+            false,
+        )
+        .await?;
 
         instrument::connection_opened();
         let _ = self
@@ -533,8 +595,14 @@ impl Net for Transport {
             self.shutdown.clone(),
         ));
 
-        self.dedup_and_store(&connection, &remote_identity, &node_key, &control_out_tx)
-            .await?;
+        self.dedup_and_store(
+            &connection,
+            &remote_identity,
+            &node_key,
+            &control_out_tx,
+            true,
+        )
+        .await?;
 
         instrument::connection_opened();
         let _ = self
@@ -591,10 +659,15 @@ impl Net for Transport {
         Ok((Box::new(IrohSend(send)), Box::new(IrohRecv(recv))))
     }
 
-    /// List all connected node IDs.
+    /// List all connected node IDs. A closed connection stays in the pool until
+    /// it is replaced or its node is pruned, but it doesn't count as connected.
     async fn connected_nodes(&self) -> Vec<String> {
         let conns = self.connections.read().await;
-        conns.keys().cloned().collect()
+        conns
+            .iter()
+            .filter(|(_, nc)| nc.is_open())
+            .map(|(node_id, _)| node_id.clone())
+            .collect()
     }
 
     /// Remove a connection (called when a peer departs or fails).
@@ -617,6 +690,21 @@ impl Net for Transport {
 // =============================================================================
 // HELPERS
 // =============================================================================
+
+/// Whether a second connection to a node should replace the open one we hold.
+///
+/// This only happens when both nodes dialed at once. Each side then has to drop
+/// the same connection, or they close both. They see the two arrive in any
+/// order, so the rule can't depend on that. The one dialed by the node with the
+/// lower endpoint id wins. Two dials from the same side are a plain duplicate,
+/// and the first one stays.
+fn new_connection_wins(
+    existing_dialed_by_us: bool,
+    new_dialed_by_us: bool,
+    we_are_lower: bool,
+) -> bool {
+    existing_dialed_by_us != new_dialed_by_us && new_dialed_by_us == we_are_lower
+}
 
 /// Read and validate a handshake from an iroh receive stream.
 /// Returns the handshake payload AND the still-live recv stream so the caller
@@ -730,6 +818,68 @@ mod allowlist_tests {
         PeerAddr {
             id: id.endpoint_id.clone(),
             hint: vec![t.local_addr()],
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ephemeral_port_is_resolved_in_the_identity() {
+        install_crypto();
+        let shutdown = CancellationToken::new();
+        let (t, _in, requested) = bind_node("a", Allowlist::open(), shutdown.clone()).await;
+
+        assert_eq!(requested.port, 0);
+        assert_eq!(t.identity().port, t.local_addr().port());
+        shutdown.cancel();
+    }
+
+    #[test]
+    fn both_sides_of_a_crossed_dial_keep_the_same_connection() {
+        // One connection dialed by the lower node, one by the higher. Each side
+        // can see them arrive in either order.
+        for we_are_lower in [true, false] {
+            let from_lower = we_are_lower; // is the lower node's dial ours?
+            let from_higher = !we_are_lower;
+            assert!(
+                new_connection_wins(from_higher, from_lower, we_are_lower),
+                "the lower node's dial replaces the other"
+            );
+            assert!(
+                !new_connection_wins(from_lower, from_higher, we_are_lower),
+                "and is never replaced by it"
+            );
+            // A repeated dial from the same side never replaces a live connection.
+            assert!(!new_connection_wins(true, true, we_are_lower));
+            assert!(!new_connection_wins(false, false, we_are_lower));
+        }
+    }
+
+    #[tokio::test]
+    async fn nodes_that_dial_each_other_at_once_keep_one_live_connection() {
+        install_crypto();
+        for round in 0..5 {
+            let shutdown = CancellationToken::new();
+            let (a, _a_in, a_id) = bind_node("a", Allowlist::open(), shutdown.clone()).await;
+            let (b, _b_in, b_id) = bind_node("b", Allowlist::open(), shutdown.clone()).await;
+
+            // Hold on to the results. Dropping one would close its connection.
+            let (_from_a, _from_b) = tokio::join!(
+                a.connect(dial_addr(&b, &b_id)),
+                b.connect(dial_addr(&a, &a_id)),
+            );
+            // Let any close of the losing connection reach the other side.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            assert_eq!(
+                a.connected_nodes().await,
+                [b_id.node_id_string()],
+                "round {round}: a lost its connection"
+            );
+            assert_eq!(
+                b.connected_nodes().await,
+                [a_id.node_id_string()],
+                "round {round}: b lost its connection"
+            );
+            shutdown.cancel();
         }
     }
 

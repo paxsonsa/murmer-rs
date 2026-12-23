@@ -42,7 +42,7 @@ let router = system.start("routing/shard-0", ShardRouter, state);
 let metrics = system.start_private("node/metrics", MetricsCollector, state);
 ```
 
-| Visibility | Edge clients | Cluster members | Replicated via OpLog |
+| Visibility | Edge clients of the actor's node | Cluster members | Replicated via OpLog |
 |---|:---:|:---:|:---:|
 | `Public` | ✓ | ✓ | ✓ |
 | `Internal` (default) | ✗ | ✓ | ✓ |
@@ -52,7 +52,9 @@ let metrics = system.start_private("node/metrics", MetricsCollector, state);
 
 ## Connecting
 
-Edge clients connect to any node in the cluster. The node you connect to acts as your sync source — it responds to pull requests with the current set of public actors.
+An edge client connects to one node. It can look up and call the public actors that node hosts.
+
+It doesn't see public actors on other nodes, because nodes don't forward calls for each other. Connect to the node that hosts the actor, or run a public actor on your gateway node that calls the others. That actor is a cluster member, so it can reach all of them.
 
 ```rust,ignore
 // Short-lived: connect, call, disconnect. `server` is an iroh::EndpointAddr

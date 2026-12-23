@@ -45,6 +45,9 @@
 //! Edge clients only discover actors registered as [`crate::receptionist::Visibility`]`::Public`.
 //! Use [`crate::System::start_public()`] on the cluster side to expose actors to Edge clients.
 //!
+//! A client only sees the actors hosted by the node it connected to. Nodes don't
+//! forward calls for each other.
+//!
 //! # Scalability
 //!
 //! Edge clients use pull-based sync — the server only responds to `RegistrySyncRequest`

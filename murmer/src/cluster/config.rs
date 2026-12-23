@@ -454,6 +454,9 @@ impl ClusterConfigBuilder {
     /// Use this when binding on `0.0.0.0` or a wildcard — the advertise
     /// address is what other nodes will use to connect back to us.
     /// If not set, the listen address is used.
+    ///
+    /// Members connect to each other as they join, so this has to be reachable
+    /// from every node. Two nodes that both advertise `0.0.0.0` can't connect.
     pub fn advertise(mut self, addr: impl Into<SocketAddr>) -> Self {
         self.advertise_addr = Some(addr.into());
         self

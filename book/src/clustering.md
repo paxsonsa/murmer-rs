@@ -161,7 +161,9 @@ are read by other nodes; each node's secret key stays in its own `.key` file.
 
 ### Auto-discovery
 
-When an actor system starts in clustered mode, it runs a server that listens for incoming connections. New nodes connect to existing ones via seed nodes and begin exchanging information about their actors. Nodes can be configured to gossip this information, allowing the network to mesh together organically.
+When an actor system starts in clustered mode, it runs a server that listens for incoming connections. A new node connects to its seed nodes. The seeds tell it who else is in the cluster, and it connects to those nodes too, so every member ends up with a direct connection to every other member.
+
+Members dial the address each node advertises. If you listen on `0.0.0.0`, set `.advertise(...)` to an address the other nodes can reach. Port 0 is fine, because the node advertises the port it was given.
 
 ### Networking layer
 
@@ -191,7 +193,8 @@ An actor on a node might have multiple inbound streams, but the mailbox system e
 
 Actor registrations are replicated across the cluster using an **OpLog** with **version vectors**:
 
-- When a local actor registers, its node broadcasts an `ActorAdd` operation to all peers.
+- When a local actor registers, its node adds a `Register` operation to its log, and peers pull it.
+- A node only logs the actors it hosts. It never announces or removes another node's actors.
 - Remote nodes create lazy endpoint factories in their local receptionists.
 - Version vectors ensure operations are idempotent and ordering is preserved.
 - When a node leaves, its registrations are pruned from all other nodes.

@@ -365,6 +365,7 @@ let system = System::local();
 let config = ClusterConfig::builder()
     .name("my-node")
     .listen("0.0.0.0:7100".parse()?)
+    .advertise("192.168.1.5:7100".parse()?)   // where other nodes reach this one
     .cookie("my-cluster-secret")
     // Seeds are dialed by key. Run `murmer id` on the seed node to get its
     // endpoint id, then build its address from the id plus host:port.
