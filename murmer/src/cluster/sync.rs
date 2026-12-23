@@ -1,4 +1,4 @@
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc};
 
 use crate::receptionist::Visibility;
 use crate::{Op, OpType, Receptionist, RemoteInvocation, ResponseRegistry};
@@ -264,9 +264,19 @@ impl Default for SpawnRegistry {
 // APPLY REMOTE OPS — process ops received from peers
 // =============================================================================
 
+/// Whether a member's sync reply skips ops we haven't seen. Logs have no holes,
+/// so a reply to our current version vector always starts at the next op.
+///
+/// Edge clients can't use this. Their replies are filtered to public actors.
+pub(crate) fn starts_after_a_gap(ops: &[Op], receptionist: &Receptionist) -> bool {
+    ops.first()
+        .is_some_and(|op| op.seq > receptionist.version_vector().get(&op.node_id) + 1)
+}
+
 /// Apply ops received from a peer. For Register ops where we know the actor
-/// type, creates the remote endpoint plumbing. For unknown types, we still
-/// store the op for relay but don't create an endpoint.
+/// type, creates the remote endpoint plumbing. Unknown types get no endpoint.
+///
+/// Ops are applied in log order, and ones we have already seen are skipped.
 pub fn apply_remote_ops(
     ops: Vec<Op>,
     receptionist: &Receptionist,
@@ -275,14 +285,31 @@ pub fn apply_remote_ops(
     event_tx: &broadcast::Sender<ClusterEvent>,
     net: &Arc<dyn Net>,
 ) {
-    // First, let the receptionist apply ops for its VersionVector tracking
-    // and event emission (Register events are emitted even for unknown types).
-    receptionist.apply_ops(ops.clone());
-
-    // For Register ops where we know the type, set up the remote endpoint.
-    // We check if an entry already exists (apply_ops might have been called
-    // before, or the actor is local to us).
+    // A batch can hold an actor's whole life. Find the last Remove for each label
+    // so we don't announce or connect to an actor that is already gone.
+    let mut last_remove = HashMap::new();
     for op in &ops {
+        if let OpType::Remove { label } = &op.op_type {
+            last_remove.insert((op.node_id.as_str(), label.as_str()), op.seq);
+        }
+    }
+
+    for op in &ops {
+        if let OpType::Register { label, .. } = &op.op_type
+            && last_remove
+                .get(&(op.node_id.as_str(), label.as_str()))
+                .is_some_and(|&removed_at| removed_at > op.seq)
+        {
+            continue;
+        }
+
+        // Tracks the VersionVector and emits events (Register events are emitted
+        // even for unknown types).
+        if !receptionist.apply_op(op) {
+            continue;
+        }
+
+        // For Register ops where we know the type, set up the remote endpoint.
         if let OpType::Register {
             label,
             actor_type_name,
@@ -295,12 +322,11 @@ pub fn apply_remote_ops(
                 continue;
             }
 
-            // Check if an entry already exists for this label
-            if receptionist.has_entry(label) {
-                continue;
-            }
-
             if let Some(factory) = type_registry.get(actor_type_name) {
+                if !receptionist.claim_label_for(label, &op.node_id) {
+                    continue;
+                }
+
                 let (wire_tx, wire_rx) = mpsc::unbounded_channel();
                 let response_registry = ResponseRegistry::new();
 
@@ -314,16 +340,9 @@ pub fn apply_remote_ops(
                     *visibility,
                 );
 
-                // Use the origin node's identity (op.node_id) as the stream
-                // target, NOT the relay node that forwarded this op.  In a
-                // 3-node setup (A → B → C), if B relays A's ops to C, C must
-                // open the stream to A (the origin), not B (the relay).
-                //
-                // op.node_id is the origin's `node_id_string()` which is also
-                // the key in Transport.connections.  If no direct connection to
-                // the origin exists yet the stream writer will fail fast and
-                // the next sync cycle will retry after the event loop
-                // establishes the connection.
+                // Nodes only write ops for actors they host, so op.node_id is the
+                // actor's home. It is also the key in Transport.connections. If
+                // the connection has dropped, the stream writer fails fast.
                 let target_node_id = op.node_id.clone();
 
                 // Route through the Runtime seam (not a raw tokio::spawn) so this
@@ -354,7 +373,7 @@ pub fn apply_remote_ops(
                 );
             } else {
                 tracing::debug!(
-                    "Unknown actor type {actor_type_name} for {label} — stored op for relay"
+                    "Unknown actor type {actor_type_name} for {label}, no endpoint created"
                 );
             }
         }

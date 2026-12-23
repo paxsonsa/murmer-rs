@@ -270,7 +270,7 @@ impl Runtime<NodeIdentity> for FocaRuntime {
     fn notify(&mut self, notification: Notification<'_, NodeIdentity>) {
         match notification {
             Notification::MemberUp(identity) => {
-                if identity.socket_addr() != self.local_identity.socket_addr() {
+                if identity.endpoint_id != self.local_identity.endpoint_id {
                     tracing::info!("SWIM: node joined: {identity}");
                     instrument::cluster_node_joined();
                     let _ = self

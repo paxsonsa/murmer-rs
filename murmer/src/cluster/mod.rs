@@ -13,7 +13,6 @@ pub mod sync;
 pub mod transport;
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,8 +22,8 @@ use tokio_util::sync::CancellationToken;
 use crate::instrument;
 use crate::runtime::{Runtime, TokioRuntime};
 use crate::{
-    Actor, DispatchRequest, Endpoint, Listing, OpType, ReceptionKey, Receptionist,
-    ReceptionistConfig, RemoteDispatch, RemoteInvocation,
+    Actor, DispatchRequest, Endpoint, Listing, ReceptionKey, Receptionist, ReceptionistConfig,
+    RemoteDispatch, RemoteInvocation,
 };
 
 use config::{ClusterConfig, NodeClass, NodeIdentity};
@@ -209,6 +208,19 @@ impl ClusterSystem {
             shutdown.clone(),
         )
         .await?;
+        // Binding resolved port 0, and peers dial the port in our identity.
+        let config = ClusterConfig {
+            identity: transport.identity().clone(),
+            ..config
+        };
+        if config.identity.socket_addr().ip().is_unspecified() {
+            tracing::warn!(
+                "{} advertises {}, which other nodes can't dial. Set an advertise address, \
+                 or members that share this problem won't connect to each other",
+                config.identity.name,
+                config.identity.socket_addr()
+            );
+        }
         let net: Arc<dyn Net> = transport;
 
         Ok(Self::start_with_net(
@@ -486,9 +498,8 @@ fn spawn_event_loop(
     let mut runtime = FocaRuntime::new(identity.clone(), event_tx.clone(), swim_tx, timer_cmd_tx);
 
     // Track node ids we're currently connecting to, to avoid duplicates.
-    let connecting = Arc::new(tokio::sync::Mutex::new(
-        std::collections::HashSet::<NodeId>::new(),
-    ));
+    let connecting = Connecting::default();
+    let local_id = identity.endpoint_id.clone();
 
     // The event loop runs on the runtime seam (Tokio in prod, the deterministic
     // SimRuntime under simulation). `loop_rt` is the clone the loop uses for its
@@ -544,31 +555,7 @@ fn spawn_event_loop(
                 Some(event) = discovery_rx.recv() => {
                     match event {
                         discovery::DiscoveryEvent::PeerDiscovered(addr) => {
-                            let peer_id = addr.id.clone();
-                            let net = Arc::clone(&net);
-                            let connecting = Arc::clone(&connecting);
-                            let mut lock = connecting.lock().await;
-                            if lock.contains(&peer_id) {
-                                continue;
-                            }
-                            lock.insert(peer_id.clone());
-                            drop(lock);
-
-                            let connecting2 = Arc::clone(&connecting);
-                            let connected_tx = connected_tx.clone();
-                            loop_rt.spawn(Box::pin(async move {
-                                match net.connect(addr).await {
-                                    Ok(ic) => {
-                                        tracing::info!("Connected to discovered peer: {peer_id}");
-                                        // Feed back into event loop for stream-accept handling
-                                        let _ = connected_tx.send(ic);
-                                    }
-                                    Err(e) => {
-                                        tracing::debug!("Failed to connect to {peer_id}: {e}");
-                                    }
-                                }
-                                connecting2.lock().await.remove(&peer_id);
-                            }));
+                            dial_peer(addr, &net, &loop_rt, &connecting, &connected_tx).await;
                         }
                     }
                 }
@@ -600,72 +587,21 @@ fn spawn_event_loop(
                             );
                         }
                         ControlMessage::RegistrySync(ops) => {
+                            // A reply can cross a prune of its sender. It then
+                            // starts after ops we have forgotten, and applying it
+                            // would mark those as seen. Ask again instead.
+                            if sync::starts_after_a_gap(&ops, &receptionist) {
+                                sync::request_sync_from_peer(&net, &receptionist, &node_id).await;
+                                continue;
+                            }
                             sync::apply_remote_ops(
-                                ops.clone(),
+                                ops,
                                 &receptionist,
                                 &type_registry,
                                 &node_id,
                                 &event_tx,
                                 &net,
                             );
-
-                            // Eager connect: if ops mention nodes we're not
-                            // connected to, initiate a connection immediately.
-                            let connected = net.connected_nodes().await;
-                            for op in &ops {
-                                if let OpType::Register { origin_addr, .. } = &op.op_type {
-                                    // Skip ops from our own node
-                                    if op.node_id == receptionist.node_id() {
-                                        continue;
-                                    }
-                                    // Skip if already connected to this node
-                                    if connected.contains(&op.node_id) {
-                                        continue;
-                                    }
-                                    // The op's node_id is `endpoint_id#incarnation`; the
-                                    // origin_addr is a host:port hint. Build the abstract
-                                    // PeerAddr to dial. Gossip carries addressing hints
-                                    // only — the allowlist hook decides authorization, so a
-                                    // gossiped peer that isn't allowlisted is rejected on dial.
-                                    let Some(peer_id) = node_id_of(&op.node_id) else {
-                                        continue;
-                                    };
-                                    let Ok(sock) = origin_addr.parse::<SocketAddr>() else {
-                                        continue;
-                                    };
-                                    let peer_addr = PeerAddr {
-                                        id: peer_id.clone(),
-                                        hint: vec![sock],
-                                    };
-                                    {
-                                        let mut lock = connecting.lock().await;
-                                        if lock.contains(&peer_id) {
-                                            continue;
-                                        }
-                                        lock.insert(peer_id.clone());
-                                    }
-
-                                    let net = Arc::clone(&net);
-                                    let connecting_clone = Arc::clone(&connecting);
-                                    let connected_tx = connected_tx.clone();
-                                    loop_rt.spawn(Box::pin(async move {
-                                        match net.connect(peer_addr).await {
-                                            Ok(ic) => {
-                                                tracing::info!(
-                                                    "Eager connect to {peer_id} succeeded"
-                                                );
-                                                let _ = connected_tx.send(ic);
-                                            }
-                                            Err(e) => {
-                                                tracing::debug!(
-                                                    "Eager connect to {peer_id} failed: {e}"
-                                                );
-                                            }
-                                        }
-                                        connecting_clone.lock().await.remove(&peer_id);
-                                    }));
-                                }
-                            }
                         }
                         ControlMessage::RegistrySyncRequest(peer_vv) => {
                             let is_edge = node_registry
@@ -809,6 +745,19 @@ fn spawn_event_loop(
                             node_registry.remove(&node_id);
                             let _ = event_tx.send(ClusterEvent::NodePruned(identity.clone()));
                         }
+                        // Full mesh: connect to a new member right away. Both
+                        // sides hear about each other, so only the lower id dials.
+                        ClusterEvent::NodeJoined(identity)
+                            if local_id < identity.endpoint_id =>
+                        {
+                            dial_members(
+                                vec![identity],
+                                &net,
+                                &loop_rt,
+                                &connecting,
+                                &connected_tx,
+                            ).await;
+                        }
                         _ => {}
                     }
                 }
@@ -831,6 +780,15 @@ fn spawn_event_loop(
                                 "Connection lost to {disconnected_node_id}, pruning actors"
                             );
                             receptionist.prune_node(disconnected_node_id);
+                            // A newer connection to the same node may already have
+                            // replaced the lost one. Rebuild its entries from it.
+                            if net.connected_nodes().await.contains(disconnected_node_id) {
+                                sync::request_sync_from_peer(
+                                    &net,
+                                    &receptionist,
+                                    disconnected_node_id,
+                                ).await;
+                            }
                         }
                     }
                 }
@@ -838,6 +796,10 @@ fn spawn_event_loop(
                 // ── Periodic registry sync (on the runtime clock) ───────
                 _ = &mut sync_timer => {
                     sync::periodic_sync(&net, &receptionist, &node_registry).await;
+                    // Pick up members we failed to reach or lost. Either side may
+                    // dial here, in case only one of them can reach the other.
+                    let members = membership.foca.iter_members().map(|m| m.id().clone()).collect();
+                    dial_members(members, &net, &loop_rt, &connecting, &connected_tx).await;
                     sync_timer = loop_rt.sleep(Duration::from_secs(5));
                 }
 
@@ -849,6 +811,76 @@ fn spawn_event_loop(
             }
         }
     }));
+}
+
+/// Peers with a dial in flight.
+type Connecting = Arc<tokio::sync::Mutex<std::collections::HashSet<NodeId>>>;
+
+/// Dial a peer in the background, unless a dial to it is already in flight. The
+/// connection comes back to the event loop through `connected_tx`.
+///
+/// Gossip and discovery carry addressing hints only. The allowlist decides
+/// authorization, so a peer that isn't on it is rejected on dial.
+async fn dial_peer(
+    addr: PeerAddr,
+    net: &Arc<dyn Net>,
+    rt: &Arc<dyn Runtime>,
+    connecting: &Connecting,
+    connected_tx: &mpsc::UnboundedSender<IncomingConnection>,
+) {
+    let peer_id = addr.id.clone();
+    if !connecting.lock().await.insert(peer_id.clone()) {
+        return;
+    }
+
+    let net = Arc::clone(net);
+    let connecting = Arc::clone(connecting);
+    let connected_tx = connected_tx.clone();
+    rt.spawn(Box::pin(async move {
+        match net.connect(addr).await {
+            Ok(ic) => {
+                tracing::info!("Connected to peer: {peer_id}");
+                // Feed back into event loop for stream-accept handling
+                let _ = connected_tx.send(ic);
+            }
+            Err(e) => {
+                tracing::debug!("Failed to connect to {peer_id}: {e}");
+            }
+        }
+        connecting.lock().await.remove(&peer_id);
+    }));
+}
+
+/// Dial the cluster members we have no connection to.
+///
+/// Actors are only announced by the node that hosts them, so a node sees another
+/// node's actors only over a direct connection.
+async fn dial_members(
+    members: Vec<NodeIdentity>,
+    net: &Arc<dyn Net>,
+    rt: &Arc<dyn Runtime>,
+    connecting: &Connecting,
+    connected_tx: &mpsc::UnboundedSender<IncomingConnection>,
+) {
+    let connected: Vec<NodeId> = net
+        .connected_nodes()
+        .await
+        .iter()
+        .filter_map(|node_id| node_id_of(node_id))
+        .collect();
+    for member in members {
+        let addr = member.socket_addr();
+        // A node that listens on 0.0.0.0 and advertises nothing can't be dialed.
+        // It has to dial us.
+        if addr.ip().is_unspecified() || connected.contains(&member.endpoint_id) {
+            continue;
+        }
+        let addr = PeerAddr {
+            hint: vec![addr],
+            id: member.endpoint_id,
+        };
+        dial_peer(addr, net, rt, connecting, connected_tx).await;
+    }
 }
 
 /// Handles a newly established connection (inbound or outbound):
@@ -885,11 +917,16 @@ async fn handle_new_connection(
 
     // Only add full cluster members to SWIM gossip — Edge clients are not peers
     if !is_edge_client {
+        // Broadcast the join, so the members we already have hear about this peer.
         let _ = membership.foca.apply_many(
             std::iter::once(foca::Member::alive(incoming.remote_identity.clone())),
-            false,
-            runtime,
+            true,
+            &mut *runtime,
         );
+        // And ask the peer who else it knows.
+        let _ = membership
+            .foca
+            .announce(incoming.remote_identity.clone(), &mut *runtime);
     }
 
     // Spawn control stream reader — reads ongoing control messages from
@@ -1843,16 +1880,9 @@ mod tests {
         let _ = tracing_subscriber::fmt().with_test_writer().try_init();
         init_crypto();
 
-        // Topology: A <--> B <--> C (linear chain).
-        // This tests that:
-        // 1. B can see actors on A (direct peer)
-        // 2. C can see actors on B (direct peer)
-        // 3. C can discover A's actors transitively (B re-records A's ops in its oplog)
-        //
-        // NOTE: C's remote endpoint for A's actor is set up with B as the
-        // relay node. Since B doesn't have A's actor locally, the QUIC stream
-        // from C→B for that actor will fail. This is a known limitation:
-        // intermediate routing is not yet implemented. We verify discovery only.
+        // Seeds form a chain: B joins through A, and C joins through B.
+        // C and A are never told about each other. They have to connect through
+        // SWIM before C can see or call A's actors.
 
         // Node A: start "counter/on-a"
         let config_a = test_config("node-a");
@@ -1898,7 +1928,7 @@ mod tests {
         let count = ep_b_from_a.send(GetCount).await.unwrap();
         assert_eq!(count, 20, "A reads B's counter directly");
 
-        // Node C: seed = B only (no direct connection to A)
+        // Node C: seed = B only
         let config_c =
             test_config_with_seed("node-c", system_b.identity().endpoint_id.clone(), addr_b);
         let system_c = ClusterSystem::start(config_c, test_type_registry(), SpawnRegistry::new())
@@ -1919,25 +1949,18 @@ mod tests {
         let count = ep_b_from_c.send(GetCount).await.unwrap();
         assert_eq!(count, 20, "C reads B's counter directly");
 
-        // C discovers A's actor transitively through B (B re-records A's registration
-        // in its own oplog via register_remote_from_node). This may take a sync cycle.
+        // C connects to A on its own and then hears about A's actor from A
         poll_until(Duration::from_secs(15), || {
             let r = system_c.receptionist().clone();
             async move { r.lookup::<TestCounter>("counter/on-a").is_some() }
         })
         .await;
 
-        // Verify transitive discovery: C's receptionist knows about A's actor
-        assert!(
-            system_c.lookup::<TestCounter>("counter/on-a").is_some(),
-            "counter/on-a should be discovered on C via transitive sync through B"
-        );
-
-        // NOTE: Sending from C to A's actor through the remote endpoint will
-        // fail because the endpoint routes through B's QUIC connection, and
-        // B doesn't have "counter/on-a" as a local actor (it's a remote entry).
-        // This is expected behavior — intermediate message routing (C→B→A) is
-        // a future feature. For now, we verify that discovery propagates transitively.
+        let ep_a_from_c = system_c
+            .lookup::<TestCounter>("counter/on-a")
+            .expect("A's actor visible from C");
+        let count = ep_a_from_c.send(GetCount).await.unwrap();
+        assert_eq!(count, 10, "C reads A's counter directly");
 
         system_a.shutdown().await;
         system_b.shutdown().await;

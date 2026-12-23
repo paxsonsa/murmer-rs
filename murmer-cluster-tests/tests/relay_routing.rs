@@ -1,20 +1,8 @@
-//! Reproducers for relayed-registration routing.
+//! Calls and lookups between nodes that joined through another node, over QUIC.
 //!
-//! A node that learns about a remote actor re-records the registration in its
-//! own OpLog under its own node id (`Receptionist::register_remote_from_node`
-//! calls `record_register_op`). A peer that receives that relayed op opens its
-//! actor stream to `op.node_id`, which is the relay and not the actor's home
-//! node. The relay has only a `Remote` entry for the label, so it answers
-//! "actor not found" and closes the stream.
-//!
-//! Both tests assert the behavior we want and are `#[ignore]`d until routing
-//! distinguishes "lives on" from "learned from". Run them with:
-//!
-//! ```sh
-//! cargo nextest run -p murmer-cluster-tests --test relay_routing --run-ignored all
-//! ```
-//!
-//! See `.llm/shared/research/2026-11-26-nats-leaf-nodes-topology.md`.
+//! A node announces only the actors it hosts. Members connect to each other to
+//! hear about the rest, and an edge client sees the one node it is attached to.
+//! `murmer/tests/registry_sync.rs` covers the same rules in the simulator.
 
 use std::time::Duration;
 
@@ -66,13 +54,7 @@ async fn wait_lookup<A: Actor + 'static>(system: &System, label: &str) -> Endpoi
 
 /// A full member that joins through a node other than the actor's home node
 /// must still be able to message the actor.
-///
-/// Today gamma learns `ping/alpha` from beta's relayed op first, points its
-/// endpoint at beta, and the endpoint stays dead (`WireClosed`) even after
-/// gamma connects to alpha directly, because `has_entry` blocks the correct
-/// registration.
 #[tokio::test]
-#[ignore = "known bug: relayed Register ops route to the relay, not the home node"]
 async fn member_joining_via_relay_can_message_actor_on_home_node() {
     init();
 
@@ -82,14 +64,9 @@ async fn member_joining_via_relay_can_message_actor_on_home_node() {
     alpha.start("ping/alpha", PingPong, PingPongState::new("alpha"));
     wait_lookup::<PingPong>(&beta, "ping/alpha").await;
 
-    // Gamma only knows beta. It discovers alpha through SWIM afterwards.
+    // Gamma only knows beta. It hears about alpha through SWIM and connects.
     let gamma = node("gamma", vec![beta.endpoint_addr().unwrap()]).await;
-    wait_lookup::<PingPong>(&gamma, "ping/alpha").await;
-
-    // Give the mesh time to form so gamma has a direct connection to alpha.
-    tokio::time::sleep(Duration::from_secs(3)).await;
-
-    let ep = gamma.lookup::<PingPong>("ping/alpha").unwrap();
+    let ep = wait_lookup::<PingPong>(&gamma, "ping/alpha").await;
     let resp = ep
         .send(Ping {
             from: "gamma".into(),
@@ -103,52 +80,49 @@ async fn member_joining_via_relay_can_message_actor_on_home_node() {
     alpha.shutdown().await;
 }
 
-/// An edge client attached to one node must be able to call a public actor
-/// that lives on another node. The edge client has a single connection, so
-/// this needs the attached node to forward.
-///
-/// Today the client discovers the actor (beta relays the public op) but the
-/// call fails with `RemoteError("response stream closed by peer")`.
+/// An edge client has one connection, and nodes don't forward calls. It must
+/// only see the actors it can call, which are the ones on the node it's attached
+/// to.
 #[tokio::test]
-#[ignore = "known gap: a node does not forward actor streams for edge clients"]
-async fn edge_client_can_call_public_actor_on_another_node() {
+async fn edge_client_sees_only_actors_on_the_node_it_is_attached_to() {
     init();
 
     let alpha = node("alpha", vec![]).await;
     let beta = node("beta", vec![alpha.endpoint_addr().unwrap()]).await;
 
+    // Beta knows about alpha's actor before the client connects.
     alpha.start_public("ping/alpha", PingPong, PingPongState::new("alpha"));
     wait_lookup::<PingPong>(&beta, "ping/alpha").await;
+    beta.start_public("ping/beta", PingPong, PingPongState::new("beta"));
 
     let client = MurmerClient::connect(beta.endpoint_addr().unwrap(), COOKIE)
         .await
         .unwrap();
     let ep = client
-        .lookup_wait::<PingPong>("ping/alpha", Duration::from_secs(5))
+        .lookup_wait::<PingPong>("ping/beta", Duration::from_secs(5))
         .await
-        .expect("edge client should discover the public actor through beta");
-
+        .expect("edge client should discover the public actor on beta");
     let resp = ep
         .send(Ping {
             from: "edge".into(),
         })
         .await
-        .expect("edge client should reach the actor on alpha through beta");
-    assert_eq!(resp, "pong from alpha (pinged by edge)");
+        .expect("edge client should reach the actor on beta");
+    assert_eq!(resp, "pong from beta (pinged by edge)");
+
+    // Beta answers a sync with everything it has, so this would be here by now.
+    assert!(client.lookup::<PingPong>("ping/alpha").is_none());
 
     client.disconnect().await;
     beta.shutdown().await;
     alpha.shutdown().await;
 }
 
-/// A node that restarts and re-registers a label must keep its own local actor.
+/// A replacement node that takes over a label must keep its own local actor.
 ///
-/// When beta leaves, alpha prunes `ping/svc` and appends its own `Remove` op.
-/// A replacement node that starts `ping/svc` and then syncs alpha's whole
-/// OpLog applies that stale `Remove` by label, with no check that the op's
-/// author owns the entry.
+/// Alpha drops `ping/svc` when beta leaves. That must not reach the replacement
+/// as an instruction to remove the actor it just started.
 #[tokio::test]
-#[ignore = "known bug: stale relayed Remove ops deregister a restarted node's local actor"]
 async fn restarted_node_keeps_its_local_actor_after_syncing_stale_remove() {
     init();
 

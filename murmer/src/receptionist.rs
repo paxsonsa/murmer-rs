@@ -114,8 +114,8 @@ pub enum ActorEvent {
 /// ```
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Visibility {
-    /// Visible to all cluster members and Edge clients.
-    /// Replicated via OpLog to every node.
+    /// Visible to all cluster members, and to Edge clients connected to this
+    /// node. Replicated via OpLog to every node.
     Public,
     /// Visible to full cluster members only, not Edge clients (default).
     /// Replicated via OpLog to every node.
@@ -942,6 +942,15 @@ impl Receptionist {
                     .unwrap()
                     .insert(label_owned.clone(), entry);
 
+                // The previous incarnation's guard announced a Remove, so peers
+                // have dropped this actor. Announce it again.
+                receptionist.record_register_op(
+                    &label_owned,
+                    std::any::type_name::<F::Actor>(),
+                    &[],
+                    Visibility::Internal,
+                );
+
                 instrument::actor_restarted(std::any::type_name::<F::Actor>());
                 instrument::receptionist_registration();
                 receptionist.emit(ActorEvent::Registered {
@@ -992,6 +1001,10 @@ impl Receptionist {
     }
 
     /// Register a remote actor from a specific node with a given visibility.
+    ///
+    /// This only changes this node's view of the cluster. It writes nothing to
+    /// the OpLog, because an op's `node_id` is where peers open their actor
+    /// streams, so only the node that hosts an actor may announce it.
     pub fn register_remote_from_node<A: Actor + 'static>(
         &self,
         label: &str,
@@ -1018,8 +1031,6 @@ impl Receptionist {
             .unwrap()
             .insert(label.to_string(), entry);
 
-        self.record_register_op(label, std::any::type_name::<A>(), &[], visibility);
-
         instrument::actor_started(std::any::type_name::<A>());
         instrument::receptionist_registration();
         self.emit(ActorEvent::Registered {
@@ -1042,7 +1053,24 @@ impl Receptionist {
             handle.abort();
         }
 
-        if let Some(entry) = self.inner.entries.lock().unwrap().remove(label) {
+        self.remove_entry(label, reason, |_| true);
+    }
+
+    /// Remove `label` if its entry satisfies `matches`, and tell everyone who
+    /// was following it. The entries lock is held throughout, so a concurrent
+    /// `start` of the same label can't log its Register before our Remove.
+    fn remove_entry(
+        &self,
+        label: &str,
+        reason: TerminationReason,
+        matches: impl FnOnce(&ActorEntry) -> bool,
+    ) {
+        let mut entries = self.inner.entries.lock().unwrap();
+        if !entries.get(label).is_some_and(matches) {
+            return;
+        }
+
+        if let Some(entry) = entries.remove(label) {
             let reason_str = match &reason {
                 TerminationReason::Stopped => "stopped",
                 TerminationReason::Panicked(_) => "panicked",
@@ -1051,10 +1079,15 @@ impl Receptionist {
             instrument::actor_stopped(&entry.actor_type_name, reason_str);
             instrument::receptionist_deregistration();
 
-            // Record remove op in oplog (immediate, no blip window for removes)
-            self.inner.oplog.lock().unwrap().append(OpType::Remove {
-                label: label.to_string(),
-            });
+            // Record remove op in oplog (immediate, no blip window for removes).
+            // Only for actors we announced: ours, and not private.
+            if matches!(entry.location, EntryLocation::Local { .. })
+                && entry.visibility != Visibility::Private
+            {
+                self.inner.oplog.lock().unwrap().append(OpType::Remove {
+                    label: label.to_string(),
+                });
+            }
 
             // Fire watches (one-shot: remove drains the list).
             // Each watcher gets its own ActorTerminated with its specific tag.
@@ -1235,6 +1268,18 @@ impl Receptionist {
     /// ```
     pub fn has_entry(&self, label: &str) -> bool {
         self.inner.entries.lock().unwrap().contains_key(label)
+    }
+
+    /// Make room for `node_id`'s registration of `label`. Returns `false` if
+    /// the label is already taken by a local actor or by that same node.
+    ///
+    /// A remote entry owned by a different node is dropped. The label has moved,
+    /// and keeping the old entry would leave it pointing at the wrong node.
+    pub(crate) fn claim_label_for(&self, label: &str, node_id: &str) -> bool {
+        self.remove_entry(label, TerminationReason::Stopped, |entry| {
+            matches!(entry.location, EntryLocation::Remote { .. }) && entry.node_id != node_id
+        });
+        !self.has_entry(label)
     }
 
     // =========================================================================
@@ -1484,45 +1529,62 @@ impl Receptionist {
     /// Apply operations received from a remote peer.
     /// Uses version vectors for deduplication — already-seen ops are skipped.
     pub fn apply_ops(&self, ops: Vec<Op>) {
-        for op in ops {
-            {
-                let mut versions = self.inner.observed_versions.lock().unwrap();
-                let already_seen = versions.get(&op.node_id) >= op.seq;
-                if already_seen {
-                    continue;
-                }
-                versions.update(&op.node_id, op.seq);
-            }
+        for op in &ops {
+            self.apply_op(op);
+        }
+    }
 
-            match &op.op_type {
-                OpType::Register {
-                    label,
-                    actor_type_name,
-                    visibility,
-                    ..
-                } => {
-                    // For remote ops, we emit an event but don't create a full entry
-                    // (the actual entry would be created by register_remote when
-                    // the connection is established).
-                    self.emit(ActorEvent::Registered {
-                        label: label.clone(),
-                        actor_type: actor_type_name.clone(),
-                        visibility: *visibility,
-                    });
-                }
-                OpType::Remove { label } => {
-                    self.deregister(label);
-                }
+    /// Apply one op from a remote peer. Returns `false` if we had already seen it.
+    pub(crate) fn apply_op(&self, op: &Op) -> bool {
+        {
+            let mut versions = self.inner.observed_versions.lock().unwrap();
+            let already_seen = versions.get(&op.node_id) >= op.seq;
+            if already_seen {
+                return false;
+            }
+            versions.update(&op.node_id, op.seq);
+        }
+
+        match &op.op_type {
+            OpType::Register {
+                label,
+                actor_type_name,
+                visibility,
+                ..
+            } => {
+                // For remote ops, we emit an event but don't create a full entry
+                // (the actual entry would be created by register_remote when
+                // the connection is established).
+                self.emit(ActorEvent::Registered {
+                    label: label.clone(),
+                    actor_type: actor_type_name.clone(),
+                    visibility: *visibility,
+                });
+            }
+            OpType::Remove { label } => {
+                // A node can only take back its own actors. The label may belong
+                // to a local actor or to another node by now.
+                self.remove_entry(label, TerminationReason::Stopped, |entry| {
+                    matches!(entry.location, EntryLocation::Remote { .. })
+                        && entry.node_id == op.node_id
+                });
             }
         }
+        true
     }
 
     /// Remove all actors owned by a specific node.
     /// Used when the cluster detects a node has left or crashed.
     ///
+    /// Also forgets which of the node's ops we have seen. If it was only a lost
+    /// connection, the node comes back with the same log, and we need all of it
+    /// again to rebuild the entries removed here.
+    ///
     /// Returns the labels of actors that were removed, so the orchestrator
     /// can determine which `ActorSpec`s need re-placement.
     pub fn prune_node(&self, node_id: &str) -> Vec<String> {
+        self.inner.observed_versions.lock().unwrap().forget(node_id);
+
         let labels_to_remove: Vec<String> = {
             let entries = self.inner.entries.lock().unwrap();
             entries
@@ -1533,7 +1595,7 @@ impl Receptionist {
         };
 
         for label in &labels_to_remove {
-            // deregister handles oplog recording + event emission
+            // deregister handles watches + event emission
             self.deregister(label);
         }
 

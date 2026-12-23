@@ -3,7 +3,8 @@
 //! The OpLog is a CRDT-inspired mechanism for keeping actor registries
 //! consistent across cluster nodes:
 //!
-//! - Each node appends [`Op`]s (Register/Remove) to its local log
+//! - Each node appends [`Op`]s (Register/Remove) to its local log, and only for
+//!   actors it hosts. An op's `node_id` is therefore always the actor's home
 //! - Nodes exchange ops they haven't seen via [`VersionVector`]-based diffing
 //! - The receptionist's [`apply_ops`](crate::Receptionist::apply_ops) method
 //!   ingests remote ops and updates the local registry
@@ -115,6 +116,11 @@ impl VersionVector {
         if seq > *entry {
             *entry = seq;
         }
+    }
+
+    /// Drop what we know about `node_id`, so its whole log counts as unseen.
+    pub(crate) fn forget(&mut self, node_id: &str) {
+        self.versions.remove(node_id);
     }
 
     pub fn merge(&mut self, other: &VersionVector) {

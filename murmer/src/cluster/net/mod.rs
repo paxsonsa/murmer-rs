@@ -56,7 +56,9 @@ use super::framing::{self, ControlMessage, FrameCodec};
 ///
 /// `Serialize`/`Deserialize` because it rides inside [`NodeIdentity`](super::config::NodeIdentity)
 /// over the handshake and foca gossip — it serializes as its inner string.
-#[derive(Clone, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, serde::Serialize, serde::Deserialize,
+)]
 pub struct NodeId(pub String);
 
 impl std::fmt::Display for NodeId {
