@@ -116,7 +116,9 @@ jobs:
       - run: cargo fmt -- --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: python -m venv .venv
-      - run: .venv/bin/pip install maturin pytest pytest-asyncio
+      # `maturin develop` runs `pip install --group dev`, which needs pip 25.1.
+      # A fresh Python 3.12 venv has an older one.
+      - run: .venv/bin/pip install --upgrade pip maturin pytest pytest-asyncio
       - run: |
           source .venv/bin/activate
           maturin develop

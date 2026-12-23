@@ -12,10 +12,12 @@ You need Rust, Python 3.10 or newer, and [maturin](https://www.maturin.rs).
 cd murmer-py
 python -m venv .venv
 source .venv/bin/activate
-pip install maturin pytest pytest-asyncio
+pip install --upgrade pip maturin pytest pytest-asyncio
 maturin develop
 pytest
 ```
+
+The pip upgrade matters. `maturin develop` needs pip 25.1 or newer, and a fresh Python 3.12 venv has an older one.
 
 `murmer-py` is not part of the cargo workspace. It is a Python extension module, so maturin builds it and `cargo build --workspace` leaves it alone.
 
