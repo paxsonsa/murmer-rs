@@ -6,6 +6,10 @@ members = [
     "examples"
 ]
 resolver = "2"
+# murmer-py is a pyo3 extension module built with maturin, not cargo. Keeping
+# it out of the workspace means `cargo build/clippy/nextest --workspace` never
+# tries to link a Python extension.
+exclude = ["murmer-py"]
 
 [workspace.dependencies]
 murmer = { path = "murmer", version = "0.4.2" }

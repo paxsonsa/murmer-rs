@@ -1,0 +1,28 @@
+[package]
+name = "murmer-py"
+version = "0.4.2"
+edition = "2024"
+authors = ["Andrew Paxson"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/paxsonsa/murmer-rs"
+description = "Python bindings for the murmer distributed actor framework"
+publish = false
+
+# Built with maturin into the `murmer._murmer` extension module. This crate is
+# deliberately NOT a member of the root workspace (see `exclude` there): a pyo3
+# cdylib needs maturin's linker flags, so `cargo build --workspace` must not
+# try to build it.
+[workspace]
+
+[lib]
+name = "_murmer"
+crate-type = ["cdylib"]
+
+[dependencies]
+murmer = { path = "../murmer" }
+iroh = "1.0.0"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+pyo3 = "0.30"
+pyo3-async-runtimes = { version = "0.30", features = ["tokio-runtime"] }

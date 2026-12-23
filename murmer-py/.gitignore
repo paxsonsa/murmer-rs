@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+.pytest_cache/
+# The compiled extension that `maturin develop` drops next to the Python sources.
+python/murmer/*.so
+python/murmer/*.pyd
+dist/

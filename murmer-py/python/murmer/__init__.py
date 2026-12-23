@@ -1,0 +1,406 @@
+"""murmer: write clustered actor services in Python.
+
+    import asyncio
+    import murmer
+
+    class Counter(murmer.Actor):
+        def __init__(self):
+            self.count = 0
+
+        @murmer.handler
+        def increment(self, amount: int) -> int:
+            self.count += amount
+            return self.count
+
+    async def main():
+        system = await murmer.System.clustered(cookie="secret", ephemeral_key=True)
+        counter = system.start("counter/main", Counter())
+        print(await counter.increment(5))
+
+    asyncio.run(main())
+
+An actor is any object with methods marked ``@handler``. Starting it returns an
+``Endpoint``. Calling ``endpoint.some_handler(*args)`` sends a message and
+awaits the reply, and it reads the same whether the actor is in this process or
+on another node.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+import pickle
+import traceback
+from typing import Any, Callable, Iterable, Protocol
+
+from . import _murmer as _native
+from ._murmer import ActorUnavailable, MurmerError, init_logging
+
+__all__ = [
+    "Actor",
+    "ActorUnavailable",
+    "Codec",
+    "Context",
+    "Endpoint",
+    "HandlerError",
+    "JsonCodec",
+    "MurmerError",
+    "PickleCodec",
+    "System",
+    "UnknownHandler",
+    "handler",
+    "init_logging",
+]
+
+# Every reply starts with one tag byte. Handler exceptions travel as a small
+# JSON record no matter which codec the cluster uses, so an error is always
+# readable even if the codecs on two nodes disagree.
+_OK = b"\x00"
+_ERR = b"\x01"
+_UNKNOWN_HANDLER = "murmer.UnknownHandler"
+
+
+# =============================================================================
+# Errors
+# =============================================================================
+
+
+class HandlerError(MurmerError):
+    """A handler raised an exception. The actor keeps running.
+
+    ``type_name``, ``message`` and ``traceback`` describe the original
+    exception as text. The exception object itself is not shipped across
+    the wire.
+    """
+
+    def __init__(self, type_name: str, message: str, tb: str = "") -> None:
+        super().__init__(f"{type_name}: {message}")
+        self.type_name = type_name
+        self.message = message
+        self.traceback = tb
+
+
+class UnknownHandler(MurmerError):
+    """The actor has no ``@handler`` method with that name."""
+
+
+# =============================================================================
+# Codecs
+# =============================================================================
+
+
+class Codec(Protocol):
+    """Turns handler arguments and return values into bytes.
+
+    Every node in a cluster has to use the same codec.
+    """
+
+    def dumps(self, obj: Any) -> bytes: ...
+
+    def loads(self, data: bytes) -> Any: ...
+
+
+class JsonCodec:
+    """The default. Safe to use with peers you don't fully trust.
+
+    Arguments and return values must be JSON types. Tuples arrive as lists.
+    """
+
+    def dumps(self, obj: Any) -> bytes:
+        return json.dumps(obj, separators=(",", ":")).encode()
+
+    def loads(self, data: bytes) -> Any:
+        return json.loads(data)
+
+
+class PickleCodec:
+    """Sends arbitrary Python objects.
+
+    Unpickling runs code chosen by the sender. Only use this when every node
+    and every edge client that can reach your actors is trusted.
+    """
+
+    def dumps(self, obj: Any) -> bytes:
+        return pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+
+    def loads(self, data: bytes) -> Any:
+        return pickle.loads(data)
+
+
+# =============================================================================
+# Actors
+# =============================================================================
+
+
+def handler(fn: Callable) -> Callable:
+    """Mark a method as callable through an ``Endpoint``.
+
+    Only marked methods are reachable from other actors and nodes. Use
+    ``async def`` for a handler that needs to await other actors.
+    """
+    fn.__murmer_handler__ = True
+    return fn
+
+
+class Context:
+    """What an actor knows about where it is running."""
+
+    __slots__ = ("label", "system")
+
+    def __init__(self, label: str, system: "System") -> None:
+        self.label = label
+        self.system = system
+
+    @property
+    def node_id(self) -> str:
+        return self.system.node_id
+
+    def stop(self) -> None:
+        """Ask this actor to stop after the current message."""
+        self.system.stop(self.label)
+
+
+class Actor:
+    """Optional base class. Subclasses get ``self.ctx`` set when started."""
+
+    ctx: Context
+
+
+def _collect_handlers(actor: Any) -> dict[str, Callable]:
+    handlers = {}
+    for name, attr in inspect.getmembers(type(actor)):
+        if getattr(attr, "__murmer_handler__", False):
+            handlers[name] = getattr(actor, name)
+    return handlers
+
+
+def _encode_error(type_name: str, message: str, tb: str = "") -> bytes:
+    record = {"type": type_name, "message": message, "traceback": tb}
+    return _ERR + json.dumps(record).encode()
+
+
+def _encode_exception(exc: BaseException) -> bytes:
+    return _encode_error(type(exc).__qualname__, str(exc), traceback.format_exc())
+
+
+class _Host:
+    """The object the native side calls into. One per started actor."""
+
+    __slots__ = ("_actor", "_codec", "_handlers")
+
+    def __init__(self, actor: Any, codec: Codec) -> None:
+        self._actor = actor
+        self._codec = codec
+        self._handlers = _collect_handlers(actor)
+        if not self._handlers:
+            raise TypeError(
+                f"{type(actor).__name__} has no @murmer.handler methods, "
+                "so nothing could ever call it"
+            )
+
+    def _murmer_dispatch(self, method: str, payload: bytes):
+        """Return reply bytes, or a coroutine resolving to them."""
+        fn = self._handlers.get(method)
+        if fn is None:
+            name = type(self._actor).__name__
+            return _encode_error(_UNKNOWN_HANDLER, f"{name} has no handler {method!r}")
+        try:
+            args, kwargs = self._codec.loads(payload)
+            result = fn(*args, **kwargs)
+        except Exception as exc:
+            return _encode_exception(exc)
+        if inspect.isawaitable(result):
+            return self._finish(result)
+        return self._encode_ok(result)
+
+    async def _finish(self, awaitable) -> bytes:
+        try:
+            return self._encode_ok(await awaitable)
+        except Exception as exc:
+            return _encode_exception(exc)
+
+    def _encode_ok(self, result: Any) -> bytes:
+        try:
+            return _OK + self._codec.dumps(result)
+        except Exception as exc:
+            return _encode_exception(exc)
+
+
+# =============================================================================
+# Endpoint
+# =============================================================================
+
+
+class Endpoint:
+    """A handle to an actor, local or remote.
+
+    ``await endpoint.increment(5)`` is shorthand for
+    ``await endpoint.ask("increment", 5)``.
+    """
+
+    __slots__ = ("_raw", "_codec", "label")
+
+    def __init__(self, raw: _native.Endpoint, codec: Codec, label: str) -> None:
+        self._raw = raw
+        self._codec = codec
+        self.label = label
+
+    async def ask(self, method: str, *args: Any, **kwargs: Any) -> Any:
+        """Call a handler and wait for its reply.
+
+        Raises ``HandlerError`` if the handler raised, ``UnknownHandler`` if
+        there is no such handler, and ``ActorUnavailable`` if the actor has
+        stopped or its node can't be reached.
+        """
+        reply = await self._raw.call(method, self._codec.dumps((args, kwargs)))
+        tag, body = reply[:1], reply[1:]
+        if tag == _OK:
+            return self._codec.loads(body)
+        if tag != _ERR:
+            raise MurmerError(f"malformed reply from {self.label!r}")
+        record = json.loads(body)
+        if record["type"] == _UNKNOWN_HANDLER:
+            raise UnknownHandler(record["message"])
+        raise HandlerError(record["type"], record["message"], record["traceback"])
+
+    def __getattr__(self, name: str) -> Callable[..., Any]:
+        if name.startswith("_"):
+            raise AttributeError(name)
+
+        def call(*args: Any, **kwargs: Any):
+            return self.ask(name, *args, **kwargs)
+
+        call.__name__ = name
+        return call
+
+    def __repr__(self) -> str:
+        return f"<murmer.Endpoint {self.label!r}>"
+
+
+# =============================================================================
+# System
+# =============================================================================
+
+
+class System:
+    """An actor system. Create one with ``System.local()`` or
+    ``await System.clustered(...)`` from inside a running asyncio loop.
+    """
+
+    def __init__(self, raw: _native.System, codec: Codec) -> None:
+        self._raw = raw
+        self._codec = codec
+
+    @classmethod
+    def local(cls, *, codec: Codec | None = None) -> "System":
+        """An in-process system with no networking. Good for tests."""
+        return cls(_native.System.local(), codec or JsonCodec())
+
+    @classmethod
+    async def clustered(
+        cls,
+        *,
+        cookie: str,
+        listen: str = "127.0.0.1:0",
+        name: str | None = None,
+        seeds: Iterable[str] = (),
+        key_path: str | None = None,
+        ephemeral_key: bool = False,
+        allowlist: str | None = None,
+        advertise: str | None = None,
+        mdns: str | None = None,
+        codec: Codec | None = None,
+    ) -> "System":
+        """Start a node that can join a cluster.
+
+        ``cookie`` is the shared cluster secret. ``seeds`` are
+        ``<endpoint_id>@<host:port>`` strings, which is what ``seed_addr``
+        returns on a running node. ``mdns`` is a service name for discovery on
+        the local network.
+
+        The node's identity is a key file, ``./murmer-node.key`` unless
+        ``key_path`` says otherwise. Two nodes sharing a key file look like the
+        same node, so give each its own, or pass ``ephemeral_key=True`` for a
+        fresh identity on every start.
+        """
+        raw = await _native.System.clustered(
+            listen=listen,
+            cookie=cookie,
+            name=name,
+            seeds=list(seeds),
+            key_path=key_path,
+            ephemeral_key=ephemeral_key,
+            allowlist=allowlist,
+            advertise=advertise,
+            mdns=mdns,
+        )
+        return cls(raw, codec or JsonCodec())
+
+    def start(self, label: str, actor: Any, *, visibility: str = "internal") -> Endpoint:
+        """Start ``actor`` under ``label`` and return its endpoint.
+
+        ``visibility`` is ``"internal"`` (the cluster can see it),
+        ``"public"`` (edge clients too) or ``"private"`` (this node only).
+        """
+        host = _Host(actor, self._codec)
+        if isinstance(actor, Actor):
+            actor.ctx = Context(label, self)
+        return Endpoint(self._raw.start(label, host, visibility), self._codec, label)
+
+    def lookup(self, label: str) -> Endpoint | None:
+        """Find an actor by label on any node. ``None`` if it isn't known here yet."""
+        raw = self._raw.lookup(label)
+        return None if raw is None else Endpoint(raw, self._codec, label)
+
+    async def wait_for(self, label: str, timeout: float = 10.0) -> Endpoint:
+        """Wait until ``label`` is known here, then return its endpoint.
+
+        Registrations from other nodes take a moment to replicate, so use this
+        instead of ``lookup`` right after a node joins.
+        """
+        deadline = asyncio.get_running_loop().time() + timeout
+        while True:
+            endpoint = self.lookup(label)
+            if endpoint is not None:
+                return endpoint
+            if asyncio.get_running_loop().time() >= deadline:
+                raise TimeoutError(f"no actor {label!r} after {timeout}s")
+            await asyncio.sleep(0.02)
+
+    def stop(self, label: str) -> None:
+        """Stop a local actor."""
+        self._raw.stop(label)
+
+    async def shutdown(self) -> None:
+        """Leave the cluster gracefully."""
+        await self._raw.shutdown()
+
+    @property
+    def is_clustered(self) -> bool:
+        return self._raw.is_clustered
+
+    @property
+    def node_id(self) -> str:
+        return self._raw.node_id
+
+    @property
+    def local_addr(self) -> str | None:
+        """The bound ``host:port``, or ``None`` for a local system."""
+        return self._raw.local_addr
+
+    @property
+    def endpoint_id(self) -> str | None:
+        """This node's public id. Safe to share."""
+        return self._raw.endpoint_id
+
+    @property
+    def seed_addr(self) -> str | None:
+        """``<endpoint_id>@<host:port>``, ready to hand to another node as a seed."""
+        return self._raw.seed_addr
+
+    async def __aenter__(self) -> "System":
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        await self.shutdown()
