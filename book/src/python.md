@@ -109,13 +109,43 @@ A handler that awaits something has to be `async def`. Here a greeter asks a cou
 
 Async handlers run on the event loop you created the system on. Regular handlers run on a worker thread, so a slow one doesn't block your event loop, but it can't await anything.
 
-> Don't await a call to an actor from inside that same actor. It can't start the new
-> message until it finishes the current one, so it waits forever. Two actors that wait
-> on each other get stuck the same way.
+### Don't make an actor wait for itself
+
+An actor can't start a new message until it finishes the current one. If a handler awaits a call to its own actor, it waits forever.
+
+Don't do this:
+
+```python
+{{#include ../../murmer-py/examples/waiting.py:self_dont}}
+```
+
+Do this. A handler is still a normal method, so call it directly:
+
+```python
+{{#include ../../murmer-py/examples/waiting.py:self_do}}
+```
+
+Two actors get stuck the same way if each one waits for the other.
+
+Don't do this:
+
+```python
+{{#include ../../murmer-py/examples/waiting.py:pair_dont}}
+```
+
+Do this. Put what the other actor needs in the message, so it doesn't have to call back:
+
+```python
+{{#include ../../murmer-py/examples/waiting.py:pair_do}}
+```
+
+`examples/waiting.py` runs all four.
 
 ## Spreading work across processes
 
 Python runs one thread of Python code at a time in each process. A pool of actors in one process won't make CPU-heavy work any faster, so put each worker in its own process and let the cluster connect them.
+
+You have to run the pool yourself for now. That means starting the worker processes and deciding which worker gets which job. Rust has a [router](./discovery.md#routing) that picks the worker for you, but you can't use it from Python yet.
 
 `examples/worker_pool.py` does this to count primes. Each worker process joins the cluster and starts one actor:
 

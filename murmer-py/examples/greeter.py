@@ -10,7 +10,7 @@ import murmer
 COOKIE = "greeter-demo"
 
 
-# ANCHOR: actors
+# The book's Python chapter shows this part. ANCHOR: actors
 class Counter(murmer.Actor):
     def __init__(self):
         self.count = 0
