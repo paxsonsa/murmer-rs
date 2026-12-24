@@ -12,6 +12,7 @@ Notes for v0.4.1 and earlier are on the [releases page](https://github.com/paxso
 ### Fixed
 
 - On macOS 27, `import murmer` failed in Python if you installed the package with `pip install`. ([#77](https://github.com/paxsonsa/murmer-rs/pull/77))
+- A Python program could crash on exit if calls were still running. It now waits for regular handlers to finish and then exits. ([#78](https://github.com/paxsonsa/murmer-rs/pull/78))
 
 ## 0.5.0
 
