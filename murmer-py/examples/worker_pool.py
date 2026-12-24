@@ -3,6 +3,9 @@
 Starts four worker processes. Each one joins the cluster as a node and hosts one
 Worker actor. The main process hands out ranges of numbers and adds up how many
 primes the workers find.
+
+The Python bindings don't have a pool yet, so this script starts the processes and
+hands out the work itself.
 """
 
 import asyncio
@@ -16,7 +19,7 @@ LIMIT = 200_000
 CHUNK = 5_000
 
 
-# ANCHOR: worker
+# The book's Python chapter shows this part. ANCHOR: worker
 class Worker(murmer.Actor):
     @murmer.handler
     def count_primes(self, start: int, stop: int) -> int:
@@ -37,7 +40,7 @@ def is_prime(n: int) -> bool:
     return n > 1 and all(n % d for d in range(2, int(n**0.5) + 1))
 
 
-# ANCHOR: pool
+# The book's Python chapter shows this part. ANCHOR: pool
 async def run_pool(system: murmer.System) -> int:
     workers = [await system.wait_for(f"worker/{i}") for i in range(WORKERS)]
     chunks = iter(range(0, LIMIT, CHUNK))

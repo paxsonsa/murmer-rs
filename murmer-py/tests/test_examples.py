@@ -8,11 +8,17 @@ import pytest
 
 EXAMPLES = Path(__file__).parent.parent / "examples"
 
-# What each example prints last. A new example needs a line here.
-LAST_LINE = {
-    "counter.py": "6",
-    "greeter.py": "hello grace, you are visitor 2",
-    "worker_pool.py": "primes below 200000: 17984",
+# What each example prints. A new example needs an entry here.
+OUTPUT = {
+    "counter.py": ["5", "6"],
+    "greeter.py": ["hello ada, you are visitor 1", "hello grace, you are visitor 2"],
+    "waiting.py": [
+        "don't call yourself: still waiting after 1 second",
+        "do: paid 30",
+        "don't wait on each other: still waiting after 1 second",
+        "do: reserved lamp",
+    ],
+    "worker_pool.py": ["primes below 200000: 17984"],
 }
 
 
@@ -28,7 +34,7 @@ def run(name, *args):
     "name", sorted(p.name for p in EXAMPLES.glob("*.py") if p.name != "cluster_counter.py")
 )
 def test_example(name):
-    assert run(name)[-1] == LAST_LINE[name]
+    assert run(name) == OUTPUT[name]
 
 
 def test_cluster_counter():
