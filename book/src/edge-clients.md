@@ -29,7 +29,7 @@ client.disconnect().await;
 
 ## Visibility: controlling what Edge clients see
 
-Every actor has a **visibility** that controls who can discover it. You set this at startup time on the server side:
+Every actor has a **visibility** that controls who can look it up and call it. You set this at startup time on the server side:
 
 ```rust,ignore
 // Public — visible to Edge clients and all cluster members
@@ -49,6 +49,14 @@ let metrics = system.start_private("node/metrics", MetricsCollector, state);
 | `Private` | ✗ | ✗ | ✗ |
 
 `Private` is a zero-overhead choice: the actor is never written to the OpLog, never serialized, and never sent over the wire. Use it for utility actors that are purely node-local implementation details — connection managers, per-node caches, local metrics collectors.
+
+Nodes check visibility on every call from another machine, so knowing an actor's label isn't enough to reach it. If a call is refused, the caller gets the same error as for an actor that doesn't exist, and the node logs a warning.
+
+> A client tells the node that it's an edge client when it connects, and the node
+> believes it. Someone with your cookie, and an allowed key if you use an allowlist,
+> could connect as a full member and call `Internal` actors. They still couldn't call
+> `Private` ones. To control who can connect at all, see
+> [Administration](./administration.md).
 
 ## Connecting
 

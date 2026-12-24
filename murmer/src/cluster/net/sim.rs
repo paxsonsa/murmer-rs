@@ -885,8 +885,15 @@ pub fn serve(
             let ctrl_tx = ctrl_tx.clone();
             let peer_key = peer_key.clone();
             rt.spawn(Box::pin(async move {
-                crate::cluster::handle_incoming_stream(receptionist, send, recv, ctrl_tx, peer_key)
-                    .await;
+                crate::cluster::handle_incoming_stream(
+                    receptionist,
+                    send,
+                    recv,
+                    ctrl_tx,
+                    peer_key,
+                    crate::receptionist::RemoteCaller::Member,
+                )
+                .await;
             }));
         }
     }));

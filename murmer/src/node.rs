@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use tokio::sync::{mpsc, oneshot};
 
-use crate::receptionist::Receptionist;
+use crate::receptionist::{Receptionist, RemoteCaller};
 use crate::wire::{DispatchRequest, RemoteInvocation, RemoteResponse};
 
 /// Simulates the receiving side of a node. Routes incoming RemoteInvocations
@@ -26,7 +26,8 @@ pub async fn run_node_receiver(
     response_tx: mpsc::UnboundedSender<RemoteResponse>,
 ) {
     while let Some(invocation) = wire_rx.recv().await {
-        let dispatch_tx = receptionist.get_dispatch_sender(&invocation.actor_label);
+        let dispatch_tx =
+            receptionist.dispatch_sender_for(&invocation.actor_label, RemoteCaller::Member);
 
         match dispatch_tx {
             Some(tx) => {

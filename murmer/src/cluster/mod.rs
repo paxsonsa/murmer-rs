@@ -20,6 +20,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::instrument;
+use crate::receptionist::RemoteCaller;
 use crate::runtime::{Runtime, TokioRuntime};
 use crate::{
     Actor, DispatchRequest, Endpoint, Listing, ReceptionKey, Receptionist, ReceptionistConfig,
@@ -945,6 +946,11 @@ async fn handle_new_connection(
     let control_tx = control_in_tx.clone();
     let shutdown_clone = shutdown.clone();
     let conn = incoming.connection;
+    let caller = if is_edge_client {
+        RemoteCaller::EdgeClient
+    } else {
+        RemoteCaller::Member
+    };
     let nid = node_id.clone();
     let receptionist_for_streams = receptionist.clone();
     let accept_rt = Arc::clone(rt);
@@ -969,6 +975,7 @@ async fn handle_new_connection(
                                     recv,
                                     ctrl_tx,
                                     nid2,
+                                    caller,
                                 ).await;
                             }));
                         }
@@ -1005,6 +1012,7 @@ async fn handle_incoming_stream(
     mut recv: Box<dyn net::RecvHalf>,
     control_tx: mpsc::UnboundedSender<(String, ControlMessage)>,
     node_id: String,
+    caller: RemoteCaller,
 ) {
     let mut codec = framing::FrameCodec::new();
     let mut buf = vec![0u8; framing::FRAME_READ_BUF];
@@ -1028,7 +1036,8 @@ async fn handle_incoming_stream(
         // Reconstruct the state: the first frame was StreamInit, now we need
         // to continue reading invocations. We'll create a wrapper that
         // delegates to handle_actor_stream but the StreamInit is already consumed.
-        handle_actor_stream_after_init(receptionist, send, recv, codec, &init.actor_label).await;
+        handle_actor_stream_after_init(receptionist, send, recv, codec, &init.actor_label, caller)
+            .await;
         return;
     }
 
@@ -1049,11 +1058,14 @@ async fn handle_actor_stream_after_init(
     mut recv: Box<dyn net::RecvHalf>,
     mut codec: framing::FrameCodec,
     actor_label: &str,
+    caller: RemoteCaller,
 ) {
-    let dispatch_tx = match receptionist.get_dispatch_sender(actor_label) {
+    let dispatch_tx = match receptionist.dispatch_sender_for(actor_label, caller) {
         Some(tx) => tx,
         None => {
-            tracing::warn!("Actor stream for unknown actor: {actor_label}");
+            // A refused caller gets the same answer as for a missing actor, so
+            // it can't use this to find out which labels exist.
+            tracing::warn!("Closing actor stream: no {actor_label} for {caller:?} callers");
             let frame =
                 framing::encode_response_frame(0, &Err(format!("actor not found: {actor_label}")));
             let _ = send.write_all(&frame).await;
