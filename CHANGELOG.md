@@ -1,0 +1,48 @@
+# Changelog
+
+Notes for v0.4.1 and earlier are on the [releases page](https://github.com/paxsonsa/murmer-rs/releases).
+
+## 0.5.0
+
+This includes everything since v0.4.1. The repo sat at 0.4.2 for a while, but that version was never released.
+
+### Upgrading
+
+- Upgrade every node in a cluster together. Older nodes announce other nodes' actors as their own, and that can send a 0.5 node to the wrong place.
+- If a node listens on `0.0.0.0`, set `advertise` to an address the other nodes can reach. Two nodes that both leave it out can't connect to each other. You get a warning at startup.
+- If an edge client calls actors on several nodes, connect it to the node that hosts them, or put a public actor on its node that calls the others.
+
+### Added
+
+- Python bindings, in `murmer-py`. You write actors in Python and call them across nodes the same way you would in Rust. There are no wheels yet, so you build it from source. ([#73](https://github.com/paxsonsa/murmer-rs/pull/73))
+
+### Changed
+
+- Every member of a cluster now connects to every other member as it joins. If a connection is missing, it tries again every 5 seconds. ([#74](https://github.com/paxsonsa/murmer-rs/pull/74))
+- Edge clients only see public actors on the node they're connected to. They used to see the others too, but calling them failed. ([#74](https://github.com/paxsonsa/murmer-rs/pull/74))
+
+### Fixed
+
+All of these are in [#74](https://github.com/paxsonsa/murmer-rs/pull/74).
+
+- Calls failed if you joined the cluster through a different node than the one hosting the actor.
+- A node could delete an actor that was still running on another node, if they shared a label.
+- A stopped actor could stay visible on other nodes.
+- Other nodes never heard about an actor again after its supervisor restarted it.
+- A node's actors didn't come back after a dropped connection was restored.
+- A node listening on port 0 told other nodes its port was 0.
+
+### Security
+
+- Updated `curve25519-dalek` (RUSTSEC-2026-0620), `ctutils` (RUSTSEC-2026-0385) and `url` (RUSTSEC-2026-0592). ([#72](https://github.com/paxsonsa/murmer-rs/pull/72))
+- Updated `h2` (RUSTSEC-2026-0258) and `lru` (RUSTSEC-2026-0253). ([#51](https://github.com/paxsonsa/murmer-rs/pull/51))
+
+These are all indirect dependencies. If your project has its own `Cargo.lock`, run `cargo update` to get them.
+
+### Dependencies
+
+- iroh 1.0.3 to 1.4.1
+- foca 0.19.0 to 1.0.0
+- mdns-sd 0.20.3 to 0.21.6
+- tokio 1.53.1 to 1.54.1
+- Smaller updates to rustls, syn, clap, thiserror, tokio-util, async-trait and futures-util
