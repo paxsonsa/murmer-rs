@@ -138,6 +138,23 @@ let ep = client
 
 See the [Edge Clients](https://paxsonsa.github.io/murmer-rs/edge-clients.html) chapter in the book for the full API, visibility model, and scalability details.
 
+## Python
+
+You can write actors in Python too, and call them across nodes the same way:
+
+```python
+class Counter(murmer.Actor):
+    def __init__(self):
+        self.count = 0
+
+    @murmer.handler
+    def increment(self, amount: int = 1) -> int:
+        self.count += amount
+        return self.count
+```
+
+It's early. Python and Rust actors can't call each other yet, and you build the package from source. The [Python](https://paxsonsa.github.io/murmer-rs/python.html) chapter in the book has the install steps and a guide.
+
 ## Documentation
 
 | Resource | Description |
@@ -145,6 +162,7 @@ See the [Edge Clients](https://paxsonsa.github.io/murmer-rs/edge-clients.html) c
 | **[The Murmer Book](https://paxsonsa.github.io/murmer-rs/)** | User guide: actors, discovery, supervision, clustering, macros, orchestration |
 | **[API Reference](https://docs.rs/murmer)** | Rustdoc on docs.rs |
 | **[Examples](https://github.com/paxsonsa/murmer-rs/tree/main/examples)** | Runnable demos: counter, cluster chat, orchestrator, edge client |
+| **[Python examples](https://github.com/paxsonsa/murmer-rs/tree/main/murmer-py/examples)** | The same idea in Python: counter, two nodes, worker pool |
 
 ## Build & Test
 
