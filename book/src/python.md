@@ -109,6 +109,8 @@ A handler that awaits something has to be `async def`. Here a greeter asks a cou
 
 Async handlers run on the event loop you created the system on. Regular handlers run on a worker thread, so a slow one doesn't block your event loop, but it can't await anything.
 
+When your program exits, Python waits for regular handlers that are still running, the same way it does for `asyncio.to_thread`. Async handlers get cut off, and asyncio may print a warning about them.
+
 ### Don't make an actor wait for itself
 
 An actor can't start a new message until it finishes the current one. If a handler awaits a call to its own actor, it waits forever.
