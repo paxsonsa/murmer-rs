@@ -5,10 +5,14 @@ on:
     branches: [main]
     paths:
       - 'book/**'
+      # The Python chapter includes these files.
+      - 'murmer-py/examples/**'
   pull_request:
     branches: [main]
     paths:
       - 'book/**'
+      # The Python chapter includes these files.
+      - 'murmer-py/examples/**'
 
 permissions:
   contents: read
