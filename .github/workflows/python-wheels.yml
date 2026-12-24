@@ -4,7 +4,8 @@ name: Python wheels
 # against the result. The "Python bindings" job in ci.yml tests a debug build,
 # which can pass when the release build doesn't even import.
 #
-# Nothing is published. The files are attached to the run.
+# The files are attached to the run. On a version tag, the last job uploads them
+# to PyPI once someone approves it.
 
 on:
   push:
@@ -78,3 +79,32 @@ jobs:
           name: sdist
           path: murmer-py/dist/*.tar.gz
           if-no-files-found: error
+
+  publish:
+    name: Publish to PyPI
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [wheel, sdist]
+    runs-on: ubuntu-latest
+    # Has a required reviewer, so this job waits for approval.
+    environment:
+      name: pypi
+      url: https://pypi.org/project/murmer/
+    permissions:
+      # Lets PyPI check that the upload came from this workflow, so there is no
+      # token to store.
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: murmer-py/dist
+          merge-multiple: true
+      # PyPI never lets you replace a file, so catch a forgotten version bump.
+      - name: Check that every file has the tag's version
+        run: |
+          if ls dist | grep -vE "^murmer-${GITHUB_REF_NAME#v}[-.]"; then
+            echo "::error::The files above don't match $GITHUB_REF_NAME. Is the version in murmer-py/Cargo.toml right?"
+            exit 1
+          fi
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: murmer-py/dist
