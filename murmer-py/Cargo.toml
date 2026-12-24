@@ -14,6 +14,11 @@ publish = false
 # try to build it.
 [workspace]
 
+[profile.release]
+# Cargo strips release builds with rust-objcopy, which can misalign the symbol
+# table. macOS 27 won't load a library like that, so `import murmer` fails.
+strip = "none"
+
 [lib]
 name = "_murmer"
 crate-type = ["cdylib"]
@@ -24,5 +29,6 @@ iroh = "1.0.0"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-pyo3 = "0.30"
+# abi3 uses only the stable C API, so one wheel works on Python 3.10 and newer.
+pyo3 = { version = "0.30", features = ["abi3-py310"] }
 pyo3-async-runtimes = { version = "0.30", features = ["tokio-runtime"] }

@@ -2,6 +2,16 @@
 
 Notes for v0.4.1 and earlier are on the [releases page](https://github.com/paxsonsa/murmer-rs/releases).
 
+## Unreleased
+
+### Added
+
+- You can build and test the Python package with `uv`. One wheel now works on every Python from 3.10 up, and CI builds wheels for Linux, macOS and Windows. It isn't on PyPI yet. ([#77](https://github.com/paxsonsa/murmer-rs/pull/77))
+
+### Fixed
+
+- On macOS 27, `import murmer` failed in Python if you installed the package with `pip install`. ([#77](https://github.com/paxsonsa/murmer-rs/pull/77))
+
 ## 0.5.0
 
 This includes everything since v0.4.1. The repo sat at 0.4.2 for a while, but that version was never released.
