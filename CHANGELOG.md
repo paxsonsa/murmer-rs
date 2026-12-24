@@ -7,10 +7,12 @@ Notes for v0.4.1 and earlier are on the [releases page](https://github.com/paxso
 ### Added
 
 - You can build and test the Python package with `uv`. One wheel now works on every Python from 3.10 up, and CI builds wheels for Linux, macOS and Windows. It isn't on PyPI yet. ([#77](https://github.com/paxsonsa/murmer-rs/pull/77))
+- The book has a Python chapter, and there are four more Python examples. ([#78](https://github.com/paxsonsa/murmer-rs/pull/78))
 
 ### Fixed
 
 - On macOS 27, `import murmer` failed in Python if you installed the package with `pip install`. ([#77](https://github.com/paxsonsa/murmer-rs/pull/77))
+- A Python program could crash on exit if calls were still running. It now waits for regular handlers to finish and then exits. ([#78](https://github.com/paxsonsa/murmer-rs/pull/78))
 
 ## 0.5.0
 

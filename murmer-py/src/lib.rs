@@ -28,11 +28,13 @@
 //!
 //! Either way the supervisor awaits the result before taking the next message,
 //! so an actor still processes one message at a time.
+//!
+//! The tokio threads keep running while Python exits, so they only enter Python
+//! through [`with_python`], which stops letting them in at that point.
 
 use std::future::Future;
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 
 use murmer::cluster::config::{ClusterConfig, Discovery};
 use murmer::cluster::sync::{SpawnRegistry, TypeRegistry};
@@ -41,8 +43,10 @@ use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
-use pyo3_async_runtimes::TaskLocals;
-use pyo3_async_runtimes::tokio::{future_into_py, get_runtime};
+use pyo3::{IntoPyObjectExt, intern};
+use tokio::runtime::Runtime;
+use tokio::sync::oneshot;
+use tokio::task::{AbortHandle, JoinSet};
 
 create_exception!(
     murmer,
@@ -58,6 +62,162 @@ create_exception!(
 );
 
 // =============================================================================
+// Between tokio and Python
+// =============================================================================
+
+/// Runs every murmer system in this process.
+static RUNTIME: LazyLock<Runtime> =
+    LazyLock::new(|| Runtime::new().expect("failed to start the tokio runtime"));
+
+/// True until Python starts to exit. A thread holds a read lock for as long as
+/// it is inside Python.
+static PYTHON_IS_UP: RwLock<bool> = RwLock::new(true);
+
+/// Run `f` inside Python, on a thread that is allowed to block.
+///
+/// This is the only way tokio code may enter Python. The tokio threads outlive
+/// the interpreter, and entering Python while it shuts down crashes the process.
+/// Once Python starts to exit this never resolves, because returning an error
+/// would only send the caller back into Python to report it.
+async fn with_python<R: Send + 'static>(f: impl FnOnce(Python<'_>) -> R + Send + 'static) -> R {
+    let ran = tokio::task::spawn_blocking(move || {
+        let is_up = PYTHON_IS_UP.read().unwrap_or_else(PoisonError::into_inner);
+        is_up.then(|| Python::attach(f))
+    });
+    match ran.await {
+        Ok(Some(out)) => out,
+        Ok(None) => std::future::pending().await,
+        Err(e) => std::panic::resume_unwind(e.into_panic()),
+    }
+}
+
+/// Runs from `atexit`, while Python still works. Waits for the threads that are
+/// inside Python to leave, and keeps any more from entering.
+#[pyfunction]
+fn close_python(py: Python<'_>) {
+    py.detach(|| *PYTHON_IS_UP.write().unwrap_or_else(PoisonError::into_inner) = false);
+}
+
+/// The asyncio loop a system was created on, and the contextvars it had then.
+/// Async handlers run there.
+#[derive(Clone)]
+struct EventLoop {
+    event_loop: Arc<Py<PyAny>>,
+    context: Arc<Py<PyAny>>,
+}
+
+impl EventLoop {
+    /// Fails with `RuntimeError` when no loop is running.
+    fn running(py: Python<'_>) -> PyResult<Self> {
+        let event_loop = running_loop(py)?.unbind();
+        let context = py.import("contextvars")?.call_method0("copy_context")?;
+        Ok(Self {
+            event_loop: Arc::new(event_loop),
+            context: Arc::new(context.unbind()),
+        })
+    }
+
+    /// Schedule `coroutine` from any thread. Its result goes to `reply`.
+    fn spawn(&self, coroutine: Bound<'_, PyAny>, reply: Reply) -> PyResult<()> {
+        let py = coroutine.py();
+        let schedule = py.import("asyncio")?.getattr("run_coroutine_threadsafe")?;
+        // A context can only be entered once at a time, so each call gets a copy.
+        self.context
+            .bind(py)
+            .call_method0("copy")?
+            .call_method1("run", (schedule, coroutine, self.event_loop.bind(py)))?
+            .call_method1("add_done_callback", (reply,))?;
+        Ok(())
+    }
+}
+
+fn running_loop(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+    py.import("asyncio")?.call_method0("get_running_loop")
+}
+
+type ReplyBytes = Result<Vec<u8>, String>;
+
+/// Passes an async handler's result back to the actor that is waiting for it.
+#[pyclass]
+struct Reply(Option<oneshot::Sender<ReplyBytes>>);
+
+#[pymethods]
+impl Reply {
+    fn __call__(&mut self, done: &Bound<'_, PyAny>) {
+        let result = done
+            .call_method0("result")
+            .and_then(|out| Ok(out.cast::<PyBytes>()?.as_bytes().to_vec()))
+            .map_err(|e| format!("python async handler failed: {e}"));
+        if let Some(reply) = self.0.take() {
+            // The actor may have stopped waiting. That's fine.
+            let _ = reply.send(result);
+        }
+    }
+}
+
+/// Run `fut` on tokio and return an asyncio future for its result. Cancelling
+/// the asyncio future drops `fut`.
+fn into_awaitable<'py, T>(
+    py: Python<'py>,
+    fut: impl Future<Output = PyResult<T>> + Send + 'static,
+) -> PyResult<Bound<'py, PyAny>>
+where
+    T: for<'a> IntoPyObject<'a> + Send + 'static,
+{
+    let event_loop = running_loop(py)?;
+    let awaitable = event_loop.call_method0("create_future")?;
+    let (event_loop, waiting) = (event_loop.unbind(), awaitable.clone().unbind());
+
+    let task = RUNTIME.spawn(async move {
+        // In a set, so that a panic comes back as an error and dropping this
+        // task drops `fut` too.
+        let mut running = JoinSet::new();
+        running.spawn(fut);
+        let result = match running.join_next().await {
+            Some(Ok(result)) => result,
+            _ => Err(MurmerError::new_err("murmer panicked during the call")),
+        };
+        with_python(move |py| {
+            let (method, value) = match result.and_then(|value| value.into_py_any(py)) {
+                Ok(value) => (intern!(py, "set_result"), value),
+                Err(e) => (intern!(py, "set_exception"), e.into_value(py).into_any()),
+            };
+            // This only fails if the loop has closed, and then nobody is waiting.
+            let _ = wrap_pyfunction!(resolve, py).and_then(|resolve| {
+                event_loop.bind(py).call_method1(
+                    intern!(py, "call_soon_threadsafe"),
+                    (resolve, waiting, method, value),
+                )
+            });
+        })
+        .await;
+    });
+    awaitable.call_method1("add_done_callback", (AbortTask(task.abort_handle()),))?;
+    Ok(awaitable)
+}
+
+/// Runs on the loop's own thread, where nothing can cancel `waiting` between the
+/// check and the call.
+#[pyfunction]
+fn resolve(waiting: &Bound<'_, PyAny>, method: &str, value: Bound<'_, PyAny>) -> PyResult<()> {
+    if !waiting.call_method0("done")?.is_truthy()? {
+        waiting.call_method1(method, (value,))?;
+    }
+    Ok(())
+}
+
+/// Does nothing if the task already finished.
+#[pyclass(frozen)]
+struct AbortTask(AbortHandle);
+
+#[pymethods]
+impl AbortTask {
+    fn __call__(&self, _done: &Bound<'_, PyAny>) {
+        self.0.abort();
+    }
+}
+
+// =============================================================================
 // PyActor — the one Rust actor type that hosts every Python actor
 // =============================================================================
 
@@ -70,8 +230,7 @@ pub struct PyActorState {
     /// `_murmer_dispatch(method: str, payload: bytes)` returning either `bytes`
     /// (sync handler) or an awaitable resolving to `bytes` (async handler).
     host: Arc<Py<PyAny>>,
-    /// The asyncio loop (and contextvars context) async handlers run on.
-    locals: TaskLocals,
+    event_loop: EventLoop,
 }
 
 impl Actor for PyActor {
@@ -88,56 +247,46 @@ impl PyActor {
         method: String,
         payload: Vec<u8>,
     ) -> Result<Vec<u8>, String> {
-        invoke(state.host.clone(), state.locals.clone(), method, payload).await
+        invoke(
+            state.host.clone(),
+            state.event_loop.clone(),
+            method,
+            payload,
+        )
+        .await
     }
-}
-
-type PyFuture = Pin<Box<dyn Future<Output = PyResult<Py<PyAny>>> + Send>>;
-
-/// What calling into Python produced.
-enum Step {
-    /// A sync handler ran to completion.
-    Done(Vec<u8>),
-    /// An async handler returned a coroutine, now scheduled on the asyncio loop.
-    Pending(PyFuture),
 }
 
 async fn invoke(
     host: Arc<Py<PyAny>>,
-    locals: TaskLocals,
+    event_loop: EventLoop,
     method: String,
     payload: Vec<u8>,
-) -> Result<Vec<u8>, String> {
-    let step = tokio::task::spawn_blocking(move || {
-        Python::attach(|py| -> PyResult<Step> {
+) -> ReplyBytes {
+    let (reply, replied) = oneshot::channel();
+    // `Some` if a regular handler ran to completion. `None` if an async handler
+    // is now running on the loop and will answer through `reply`.
+    let done = with_python(move |py| {
+        let dispatch = || -> PyResult<Option<Vec<u8>>> {
             let out = host
                 .bind(py)
                 .call_method1("_murmer_dispatch", (method, PyBytes::new(py, &payload)))?;
-            if out.is_instance_of::<PyBytes>() {
-                Ok(Step::Done(out.cast::<PyBytes>()?.as_bytes().to_vec()))
-            } else {
-                let fut = pyo3_async_runtimes::into_future_with_locals(&locals, out)?;
-                Ok(Step::Pending(Box::pin(fut)))
+            if let Ok(bytes) = out.cast::<PyBytes>() {
+                return Ok(Some(bytes.as_bytes().to_vec()));
             }
-        })
+            event_loop.spawn(out, Reply(Some(reply)))?;
+            Ok(None)
+        };
+        // Formatting a Python error needs Python, so do it in here.
+        dispatch().map_err(|e| format!("python dispatch failed: {e}"))
     })
-    .await
-    .map_err(|e| format!("python handler task failed: {e}"))?
-    .map_err(|e| format!("python dispatch failed: {e}"))?;
+    .await?;
 
-    match step {
-        Step::Done(bytes) => Ok(bytes),
-        Step::Pending(fut) => {
-            let out = fut
-                .await
-                .map_err(|e| format!("python async handler failed: {e}"))?;
-            Python::attach(|py| {
-                out.bind(py)
-                    .cast::<PyBytes>()
-                    .map(|b| b.as_bytes().to_vec())
-                    .map_err(|e| format!("python handler must resolve to bytes: {e}"))
-            })
-        }
+    match done {
+        Some(bytes) => Ok(bytes),
+        None => replied
+            .await
+            .unwrap_or_else(|_| Err("the event loop closed during the call".into())),
     }
 }
 
@@ -150,11 +299,7 @@ async fn invoke(
 #[pyclass(name = "System", module = "murmer._murmer", frozen)]
 pub struct PySystem {
     system: Arc<System>,
-    locals: TaskLocals,
-}
-
-fn running_locals(py: Python<'_>) -> PyResult<TaskLocals> {
-    TaskLocals::with_running_loop(py)?.copy_context(py)
+    event_loop: EventLoop,
 }
 
 fn resolve_addr(s: &str) -> PyResult<SocketAddr> {
@@ -208,11 +353,11 @@ impl PySystem {
     /// An in-process system with no networking.
     #[staticmethod]
     fn local(py: Python<'_>) -> PyResult<Self> {
-        let locals = running_locals(py)?;
-        let _rt = get_runtime().enter();
+        let event_loop = EventLoop::running(py)?;
+        let _rt = RUNTIME.enter();
         Ok(Self {
             system: Arc::new(System::local()),
-            locals,
+            event_loop,
         })
     }
 
@@ -233,7 +378,7 @@ impl PySystem {
         advertise: Option<String>,
         mdns: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let locals = running_locals(py)?;
+        let event_loop = EventLoop::running(py)?;
 
         let mut builder = ClusterConfig::builder()
             .listen(resolve_addr(listen)?)
@@ -270,13 +415,13 @@ impl PySystem {
         }
         let config = builder.build().map_err(MurmerError::new_err)?;
 
-        future_into_py(py, async move {
+        into_awaitable(py, async move {
             let system = System::clustered(config, type_registry(), SpawnRegistry::new())
                 .await
                 .map_err(|e| MurmerError::new_err(e.to_string()))?;
             Ok(PySystem {
                 system: Arc::new(system),
-                locals,
+                event_loop,
             })
         })
     }
@@ -291,9 +436,9 @@ impl PySystem {
         }
         let state = PyActorState {
             host: Arc::new(host),
-            locals: self.locals.clone(),
+            event_loop: self.event_loop.clone(),
         };
-        let _rt = get_runtime().enter();
+        let _rt = RUNTIME.enter();
         let ep = match visibility {
             "internal" => self.system.start(label, PyActor, state),
             "public" => self.system.start_public(label, PyActor, state),
@@ -322,7 +467,7 @@ impl PySystem {
     /// Leave the cluster gracefully. Returns an awaitable.
     fn shutdown<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let system = self.system.clone();
-        future_into_py(py, async move {
+        into_awaitable(py, async move {
             system.shutdown().await;
             Ok(())
         })
@@ -364,6 +509,19 @@ impl PySystem {
 // Endpoint
 // =============================================================================
 
+/// Reply bytes that become a Python `bytes` once we are inside Python.
+struct ReplyPayload(Vec<u8>);
+
+impl<'py> IntoPyObject<'py> for ReplyPayload {
+    type Target = PyBytes;
+    type Output = Bound<'py, PyBytes>;
+    type Error = std::convert::Infallible;
+
+    fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
+        Ok(PyBytes::new(py, &self.0))
+    }
+}
+
 /// A handle to a Python actor, local or remote.
 #[pyclass(name = "Endpoint", module = "murmer._murmer", frozen)]
 pub struct PyEndpoint {
@@ -382,9 +540,9 @@ impl PyEndpoint {
     ) -> PyResult<Bound<'py, PyAny>> {
         let ep = self.ep.clone();
         let payload = payload.to_vec();
-        future_into_py(py, async move {
+        into_awaitable(py, async move {
             match ep.call(method, payload).await {
-                Ok(Ok(bytes)) => Ok(Python::attach(|py| PyBytes::new(py, &bytes).unbind())),
+                Ok(Ok(bytes)) => Ok(ReplyPayload(bytes)),
                 Ok(Err(msg)) => Err(MurmerError::new_err(msg)),
                 Err(
                     e @ (SendError::MailboxClosed
@@ -421,5 +579,8 @@ fn _murmer(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyEndpoint>()?;
     m.add("MurmerError", m.py().get_type::<MurmerError>())?;
     m.add("ActorUnavailable", m.py().get_type::<ActorUnavailable>())?;
+    m.py()
+        .import("atexit")?
+        .call_method1("register", (wrap_pyfunction!(close_python, m)?,))?;
     Ok(())
 }

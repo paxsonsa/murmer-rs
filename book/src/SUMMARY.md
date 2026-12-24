@@ -8,6 +8,7 @@
 - [Supervision](./supervision.md)
 - [Clustering](./clustering.md)
 - [Edge Clients](./edge-clients.md)
+- [Python](./python.md)
 - [Simulation Testing](./simulation.md)
   - [The Determinism Contract](./simulation-determinism.md)
   - [Extending Simulation](./simulation-extending.md)
