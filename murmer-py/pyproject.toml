@@ -25,7 +25,7 @@ classifiers = [
 dynamic = ["version"]
 
 [project.urls]
-Documentation = "https://github.com/paxsonsa/murmer-rs/tree/main/murmer-py#readme"
+Documentation = "https://paxsonsa.github.io/murmer-rs/python.html"
 Repository = "https://github.com/paxsonsa/murmer-rs"
 Changelog = "https://github.com/paxsonsa/murmer-rs/blob/main/CHANGELOG.md"
 

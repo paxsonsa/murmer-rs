@@ -251,7 +251,8 @@ class Endpoint:
 
         Raises ``HandlerError`` if the handler raised, ``UnknownHandler`` if
         there is no such handler, and ``ActorUnavailable`` if the actor has
-        stopped or its node can't be reached.
+        stopped or its node is gone. If the connection breaks or a remote actor
+        stops during the call, it raises plain ``MurmerError``.
         """
         reply = await self._raw.call(method, self._codec.dumps((args, kwargs)))
         tag, body = reply[:1], reply[1:]

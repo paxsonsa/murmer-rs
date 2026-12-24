@@ -12,6 +12,8 @@ Murmer is a distributed actor framework for Rust, built on tokio and QUIC.
 
 It provides typed, location-transparent actors that communicate through message passing. Whether an actor lives in the same process or on a remote node across the network, you interact with it through the same `Endpoint<A>` API.
 
+You can also write actors in Python. See the [Python](./python.md) chapter.
+
 <details>
 <summary><strong>Why I built this</strong></summary>
 

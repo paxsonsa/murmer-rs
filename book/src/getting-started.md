@@ -2,6 +2,8 @@
 
 This chapter goes deeper into the components you saw in the [introduction](./introduction.md). If you haven't seen the 1-minute example yet, start there — this chapter assumes you've seen the basics and want to understand more.
 
+If you want to write actors in Python, go to the [Python](./python.md) chapter.
+
 ## Dependencies
 
 ```toml
