@@ -110,16 +110,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: murmer-py
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v10.4.2
       - run: cargo fmt -- --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: python -m venv .venv
-      # `maturin develop` runs `pip install --group dev`, which needs pip 25.1.
-      # A fresh Python 3.12 venv has an older one.
-      - run: .venv/bin/pip install --upgrade pip maturin pytest pytest-asyncio
-      - run: |
-          source .venv/bin/activate
-          maturin develop
-          pytest -q
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: uv sync --locked
+      - run: uv run --locked pytest -q

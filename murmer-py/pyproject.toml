@@ -1,13 +1,33 @@
 [build-system]
-requires = ["maturin>=1.7,<2"]
+# 1.9.4 is the oldest maturin that stops pyo3 linking libpython, which wheels
+# must not do. `editable-profile` below needs 1.10.
+requires = ["maturin>=1.10,<2"]
 build-backend = "maturin"
 
 [project]
 name = "murmer"
 description = "Python bindings for the murmer distributed actor framework"
+readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT OR Apache-2.0" }
+license = "MIT OR Apache-2.0"
+license-files = ["LICENSE-MIT", "LICENSE-APACHE"]
+authors = [{ name = "Andrew Paxson" }]
+keywords = ["actor", "distributed", "actor-model", "async"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Framework :: AsyncIO",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Rust",
+    "Topic :: System :: Distributed Computing",
+]
+# Read from Cargo.toml, so the package and the crates share one version.
 dynamic = ["version"]
+
+[project.urls]
+Documentation = "https://github.com/paxsonsa/murmer-rs/tree/main/murmer-py#readme"
+Repository = "https://github.com/paxsonsa/murmer-rs"
+Changelog = "https://github.com/paxsonsa/murmer-rs/blob/main/CHANGELOG.md"
 
 [dependency-groups]
 dev = ["pytest>=8", "pytest-asyncio>=0.24"]
@@ -15,6 +35,19 @@ dev = ["pytest>=8", "pytest-asyncio>=0.24"]
 [tool.maturin]
 python-source = "python"
 module-name = "murmer._murmer"
+# `uv sync` and `pip install -e` skip the optimizer, so rebuilds are quick.
+editable-profile = "dev"
+
+[tool.uv]
+# Rebuild the extension when the Rust code changes, here or in the crates it uses.
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "Cargo.toml" },
+    { file = "Cargo.lock" },
+    { file = "src/**/*.rs" },
+    { file = "../murmer/src/**/*.rs" },
+    { file = "../murmer-macros/src/**/*.rs" },
+]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

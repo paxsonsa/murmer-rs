@@ -4,22 +4,31 @@ Python bindings for murmer. You write actors as plain Python classes and run the
 
 This is a first cut. It covers Python actors talking to Python actors. See [What doesn't work yet](#what-doesnt-work-yet) before you build on it.
 
-## Build it
+## Install it
 
-You need Rust, Python 3.10 or newer, and [maturin](https://www.maturin.rs).
+It isn't on PyPI yet, so pip builds it from source. You need [Rust](https://rustup.rs) and Python 3.10 or newer. The build takes a minute or two.
+
+```sh
+pip install "murmer @ git+https://github.com/paxsonsa/murmer-rs#subdirectory=murmer-py"
+```
+
+If you have the repo checked out, `pip install ./murmer-py` does the same thing.
+
+## Work on it
+
+I use [uv](https://docs.astral.sh/uv/) for this. `uv sync` builds the extension and installs the test tools.
 
 ```sh
 cd murmer-py
-python -m venv .venv
-source .venv/bin/activate
-pip install --upgrade pip maturin pytest pytest-asyncio
-maturin develop
-pytest
+uv sync
+uv run pytest
 ```
 
-The pip upgrade matters. `maturin develop` needs pip 25.1 or newer, and a fresh Python 3.12 venv has an older one.
+`uv run` rebuilds the extension first if any of the Rust code changed, including the `murmer` crate itself.
 
-`murmer-py` is not part of the cargo workspace. It is a Python extension module, so maturin builds it and `cargo build --workspace` leaves it alone.
+`uv build` puts a source package and a wheel in `dist/`. The wheel works on Python 3.10 and newer, on the same kind of machine you built it on. CI builds wheels for Linux, macOS and Windows when a pull request touches `murmer-py`, and you can download them from the "Python wheels" run.
+
+`murmer-py` is not part of the cargo workspace. It is a Python extension module, so [maturin](https://www.maturin.rs) builds it and `cargo build --workspace` leaves it alone.
 
 ## An actor
 
@@ -143,4 +152,4 @@ Missing from the bindings:
 - Restart policies. A Python actor that stops stays stopped.
 - `watch`, reception keys, listings, routers and timers.
 - Typed lookups. Every Python actor has the same Rust type, so `lookup` returns whatever is registered under the label.
-- Wheels. You build from source.
+- `pip install murmer`. It isn't on PyPI, so you build from source.

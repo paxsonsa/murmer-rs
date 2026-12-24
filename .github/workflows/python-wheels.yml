@@ -1,0 +1,80 @@
+name: Python wheels
+
+# Builds the Python package the way people install it, and runs the tests
+# against the result. The "Python bindings" job in ci.yml tests a debug build,
+# which can pass when the release build doesn't even import.
+#
+# Nothing is published. The files are attached to the run.
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  pull_request:
+    paths:
+      - 'murmer-py/**'
+      - '.github/workflows/python-wheels.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+defaults:
+  run:
+    shell: bash
+    working-directory: murmer-py
+
+jobs:
+  wheel:
+    name: Wheel (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, runner: ubuntu-latest }
+          - { name: linux-aarch64, runner: ubuntu-24.04-arm }
+          - { name: macos-arm64, runner: macos-latest }
+          - { name: macos-x86_64, runner: macos-15-intel }
+          - { name: windows-x86_64, runner: windows-latest }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: PyO3/maturin-action@v1
+        with:
+          working-directory: murmer-py
+          args: --release --locked --out dist
+          # Linux only. Builds in a container with an old glibc, so the wheel
+          # runs on older distributions too.
+          manylinux: auto
+      # One wheel covers every Python, so test the oldest and the newest.
+      - name: Test on Python 3.10
+        run: uv run --isolated --no-project --python 3.10 --with "$(ls dist/*.whl)" --with pytest --with pytest-asyncio pytest -q
+      - name: Test on Python 3.14
+        run: uv run --isolated --no-project --python 3.14 --with "$(ls dist/*.whl)" --with pytest --with pytest-asyncio pytest -q
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheel-${{ matrix.name }}
+          path: murmer-py/dist/*.whl
+          if-no-files-found: error
+
+  sdist:
+    name: Source package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv build --sdist
+      - name: Install it and run the tests
+        run: uv run --isolated --no-project --python 3.12 --with "$(ls dist/*.tar.gz)" --with pytest --with pytest-asyncio pytest -q
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sdist
+          path: murmer-py/dist/*.tar.gz
+          if-no-files-found: error
