@@ -84,10 +84,10 @@ pub enum ActorEvent {
 }
 
 // =============================================================================
-// VISIBILITY — actor replication and discovery scope
+// VISIBILITY — who can see and call an actor
 // =============================================================================
 
-/// Controls the replication and discovery scope of an actor.
+/// Controls who can see an actor, and who can call it.
 ///
 /// | Variant | Edge clients | Cluster members | Other nodes |
 /// |---------|-------------|-----------------|-------------|
@@ -99,6 +99,11 @@ pub enum ActorEvent {
 /// connected via `MurmerClient`. Use `Private` for utility actors that are
 /// purely node-local implementation details — they will never appear in
 /// any remote node's receptionist.
+///
+/// Nodes check this on every call from another machine, so knowing a label isn't
+/// enough to reach a hidden actor. An Edge client says that it is one when it
+/// connects, though, and anyone holding the cookie (and an allowed key) can
+/// connect as a full member instead. They still can't call `Private` actors.
 ///
 /// # Examples
 ///
@@ -125,6 +130,23 @@ pub enum Visibility {
     /// and Edge clients. Use for utility actors that are purely internal
     /// to the node (e.g., connection managers, local caches, metrics collectors).
     Private,
+}
+
+/// What kind of peer a call from another machine came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemoteCaller {
+    Member,
+    EdgeClient,
+}
+
+impl Visibility {
+    fn allows(self, caller: RemoteCaller) -> bool {
+        match self {
+            Visibility::Public => true,
+            Visibility::Internal => caller == RemoteCaller::Member,
+            Visibility::Private => false,
+        }
+    }
 }
 
 // =============================================================================
@@ -160,9 +182,16 @@ pub(crate) struct ActorEntry {
     pub(crate) location: EntryLocation,
     pub(crate) keys: Vec<ErasedReceptionKey>,
     pub(crate) node_id: String,
-    /// Replication and discovery scope. Used in Phase 3+ for Edge client filtering.
-    #[allow(dead_code)]
     pub(crate) visibility: Visibility,
+}
+
+impl ActorEntry {
+    fn dispatch_sender(&self) -> Option<mpsc::UnboundedSender<DispatchRequest>> {
+        match &self.location {
+            EntryLocation::Local { dispatch_tx, .. } => Some(dispatch_tx.clone()),
+            EntryLocation::Remote { .. } => None,
+        }
+    }
 }
 
 pub(crate) enum EntryLocation {
@@ -1244,18 +1273,37 @@ impl Receptionist {
         }
     }
 
+    /// Get the dispatch channel for a call from another machine. Returns `None`
+    /// if there is no such local actor, or if its visibility rules `caller` out.
+    pub(crate) fn dispatch_sender_for(
+        &self,
+        label: &str,
+        caller: RemoteCaller,
+    ) -> Option<mpsc::UnboundedSender<DispatchRequest>> {
+        let entries = self.inner.entries.lock().unwrap();
+        let entry = entries.get(label)?;
+        if !entry.visibility.allows(caller) {
+            tracing::warn!(
+                "Refused a call to {label}: {:?} actor, {caller:?} caller",
+                entry.visibility
+            );
+            return None;
+        }
+        entry.dispatch_sender()
+    }
+
     /// Get the dispatch channel for routing incoming remote messages
-    /// to a local actor's supervisor.
+    /// to a local actor's supervisor. Doesn't check the actor's [`Visibility`].
     pub fn get_dispatch_sender(
         &self,
         label: &str,
     ) -> Option<mpsc::UnboundedSender<DispatchRequest>> {
-        let entries = self.inner.entries.lock().unwrap();
-        let entry = entries.get(label)?;
-        match &entry.location {
-            EntryLocation::Local { dispatch_tx, .. } => Some(dispatch_tx.clone()),
-            EntryLocation::Remote { .. } => None,
-        }
+        self.inner
+            .entries
+            .lock()
+            .unwrap()
+            .get(label)?
+            .dispatch_sender()
     }
 
     /// Check if an entry exists for the given label.

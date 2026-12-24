@@ -23,7 +23,7 @@ This includes everything since v0.4.1. The repo sat at 0.4.2 for a while, but th
 
 ### Fixed
 
-All of these are in [#74](https://github.com/paxsonsa/murmer-rs/pull/74).
+These are in [#74](https://github.com/paxsonsa/murmer-rs/pull/74), except the last one, which is in [#76](https://github.com/paxsonsa/murmer-rs/pull/76).
 
 - Calls failed if you joined the cluster through a different node than the one hosting the actor.
 - A node could delete an actor that was still running on another node, if they shared a label.
@@ -31,6 +31,7 @@ All of these are in [#74](https://github.com/paxsonsa/murmer-rs/pull/74).
 - Other nodes never heard about an actor again after its supervisor restarted it.
 - A node's actors didn't come back after a dropped connection was restored.
 - A node listening on port 0 told other nodes its port was 0.
+- Visibility only hid actors from lookup. An edge client that knew the label could still call an internal or private actor, and so could another node with a private one. Nodes now refuse those calls.
 
 ### Security
 
