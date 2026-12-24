@@ -8,11 +8,13 @@ You can write murmer actors in Python. Each actor is a plain Python class. The n
 
 ## Install it
 
-You need [Rust](https://rustup.rs) and Python 3.10 or newer. The package isn't on PyPI yet, so pip builds it from source. That takes a minute or two.
+You need Python 3.10 or newer.
 
 ```sh
-pip install "murmer @ git+https://github.com/paxsonsa/murmer-rs#subdirectory=murmer-py"
+pip install murmer
 ```
+
+There are wheels for macOS, for Linux on x86-64 and ARM64, and for Windows on x86-64. Anywhere else, pip builds the package from source, so you need [Rust](https://rustup.rs) too.
 
 If you want to work on the package itself, the [murmer-py README](https://github.com/paxsonsa/murmer-rs/tree/main/murmer-py#work-on-it) covers that.
 
@@ -234,4 +236,3 @@ It takes the same filters as `tracing`, so `"warn,murmer::cluster=debug"` works 
 - There are no restart policies. If a Python actor stops, it stays stopped.
 - `watch`, reception keys, listings and routers aren't available from Python.
 - `lookup` doesn't check types. It returns whatever Python actor has that label.
-- It isn't on PyPI, so `pip install murmer` doesn't work.
