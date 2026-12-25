@@ -32,10 +32,13 @@ import inspect
 import json
 import pickle
 import traceback
-from typing import Any, Callable, Iterable, Protocol
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Protocol
 
 from . import _murmer as _native
 from ._murmer import ActorUnavailable, MurmerError, init_logging
+
+if TYPE_CHECKING:
+    from ._process import ProcessHost
 
 __all__ = [
     "Actor",
@@ -59,6 +62,7 @@ __all__ = [
 _OK = b"\x00"
 _ERR = b"\x01"
 _UNKNOWN_HANDLER = "murmer.UnknownHandler"
+_UNAVAILABLE = "murmer.ActorUnavailable"
 
 
 # =============================================================================
@@ -189,15 +193,20 @@ class _Host:
 
     __slots__ = ("_actor", "_codec", "_handlers")
 
-    def __init__(self, actor: Any, codec: Codec) -> None:
+    def __init__(self, actor: Any, label: str, system: "System") -> None:
         self._actor = actor
-        self._codec = codec
+        self._codec = system._codec
         self._handlers = _collect_handlers(actor)
         if not self._handlers:
             raise TypeError(
                 f"{type(actor).__name__} has no @murmer.handler methods, "
                 "so nothing could ever call it"
             )
+        if isinstance(actor, Actor):
+            actor.ctx = Context(label, system)
+
+    def _murmer_stopped(self) -> None:
+        """The actor has handled its last message."""
 
     def _murmer_dispatch(self, method: str, payload: bytes):
         """Return reply bytes, or a coroutine resolving to them."""
@@ -263,6 +272,8 @@ class Endpoint:
         record = json.loads(body)
         if record["type"] == _UNKNOWN_HANDLER:
             raise UnknownHandler(record["message"])
+        if record["type"] == _UNAVAILABLE:
+            raise ActorUnavailable(record["message"])
         raise HandlerError(record["type"], record["message"], record["traceback"])
 
     def __getattr__(self, name: str) -> Callable[..., Any]:
@@ -292,6 +303,7 @@ class System:
     def __init__(self, raw: _native.System, codec: Codec) -> None:
         self._raw = raw
         self._codec = codec
+        self._processes: set[ProcessHost] = set()
 
     @classmethod
     def local(cls, *, codec: Codec | None = None) -> "System":
@@ -344,10 +356,44 @@ class System:
         ``visibility`` is ``"internal"`` (the cluster can see it),
         ``"public"`` (edge clients too) or ``"private"`` (this node only).
         """
-        host = _Host(actor, self._codec)
-        if isinstance(actor, Actor):
-            actor.ctx = Context(label, self)
+        host = _Host(actor, label, self)
         return Endpoint(self._raw.start(label, host, visibility), self._codec, label)
+
+    async def start_process(
+        self,
+        label: str,
+        factory: Callable[..., Any],
+        /,
+        *args: Any,
+        visibility: str = "internal",
+        **kwargs: Any,
+    ) -> Endpoint:
+        """Start an actor in its own process and return its endpoint.
+
+        Use it for an actor that does heavy work in Python code, so it can't slow
+        this process down. Pass the class and its arguments, not an instance:
+        ``await system.start_process("report", ReportBuilder, "a4")``. The new
+        process creates the actor, so the class has to be importable from a file
+        and the arguments have to be picklable. Guard your script with
+        ``if __name__ == "__main__":``, because the new process imports it too.
+
+        Raises ``HandlerError`` if creating the actor raises. If the process dies
+        later, calls raise ``ActorUnavailable``, and it isn't restarted.
+        """
+        from ._process import ProcessHost
+
+        if not callable(factory):
+            name = type(factory).__name__
+            raise TypeError(f"pass the class {name}, not an instance of it")
+        host = ProcessHost(self, label, factory, args, kwargs)
+        try:
+            await asyncio.wrap_future(host.ready)
+            raw = self._raw.start(label, host, visibility)
+        except BaseException:
+            host.kill()
+            raise
+        host.registered()
+        return Endpoint(raw, self._codec, label)
 
     def lookup(self, label: str) -> Endpoint | None:
         """Find an actor by label on any node. ``None`` if it isn't known here yet."""
@@ -374,8 +420,15 @@ class System:
         self._raw.stop(label)
 
     async def shutdown(self) -> None:
-        """Leave the cluster gracefully."""
+        """Leave the cluster gracefully, and end the processes this system started.
+
+        A process that is still working gets 5 seconds to finish its call.
+        """
         await self._raw.shutdown()
+        if self._processes:
+            from ._process import close_all
+
+            await asyncio.to_thread(close_all, self._processes)
 
     @property
     def is_clustered(self) -> bool:
