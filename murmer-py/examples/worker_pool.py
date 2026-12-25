@@ -4,8 +4,9 @@ Starts four worker processes. Each one joins the cluster as a node and hosts one
 Worker actor. The main process hands out ranges of numbers and adds up how many
 primes the workers find.
 
-The Python bindings don't have a pool yet, so this script starts the processes and
-hands out the work itself.
+You only need this for heavy work in Python code. The book's Python chapter has a
+table for the other cases. The bindings don't have a pool yet, so this script starts
+the processes and hands out the work itself.
 """
 
 import asyncio
