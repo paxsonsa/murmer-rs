@@ -145,11 +145,25 @@ Do this. Put what the other actor needs in the message, so it doesn't have to ca
 
 `examples/waiting.py` runs all four.
 
-## Spreading work across processes
+## CPU-heavy work
 
-Python runs one thread of Python code at a time in each process. A pool of actors in one process won't make CPU-heavy work any faster, so put each worker in its own process and let the cluster connect them.
+Most programs can skip this section. Start your actors with `system.start` and you're done.
 
-You have to run the pool yourself for now. That means starting the worker processes and deciding which worker gets which job. Rust has a [router](./discovery.md#routing) that picks the worker for you, but you can't use it from Python yet.
+It matters when a handler keeps a CPU core busy for a while. An actor handles one message at a time, so you need more than one actor to do work in parallel. Python also runs only one thread of Python code at a time in each process, so sometimes you need more than one process too. It depends on what the handler does:
+
+| What the handler does | What to do |
+|---|---|
+| Waits on a network, a disk or a database | Start more actors in the same process. |
+| Does heavy work in a library that releases Python's lock (the GIL), like a lot of NumPy | Start more actors in the same process, and use regular `def` handlers. |
+| Does heavy work in Python code | Start each actor in its own process. |
+
+The `def` in the second row matters. Regular handlers run on worker threads, so they can run at the same time once the library lets go of the lock. Async handlers all share your event loop's thread, so heavy work in one holds up everything else on the loop. I timed four big NumPy sorts on my Mac. Going from one actor to four made them 3.8 times faster with `def` handlers and no faster with `async def`.
+
+### Spreading work across processes
+
+This is for the last row of the table. Each worker runs in its own process, and the cluster connects them.
+
+You have to start the worker processes yourself for now, and decide which worker gets which job. Rust has a [router](./discovery.md#routing) that picks the worker for you, but you can't use it from Python yet.
 
 `examples/worker_pool.py` does this to count primes. Each worker process joins the cluster and starts one actor:
 
