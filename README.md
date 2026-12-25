@@ -172,6 +172,8 @@ cargo nextest run
 cargo clippy -- -D warnings
 ```
 
+[AGENTS.md](AGENTS.md) lists everything CI checks and the rules for changing the code. It's written for coding agents, but it's a good place for people to start too.
+
 ## Why murmer?
 
 I've spent years working with Elixir and the BEAM VM, and the actor model there is something I've grown deeply fond of — the simplicity of processes, message passing, and supervision just *works*. When I looked at bringing that experience to Rust, the existing frameworks were impressive but getting a basic actor up and running was complex, and adding remote communication was even more so.

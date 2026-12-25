@@ -1,6 +1,6 @@
 target/
 .DS_Store
-CLAUDE.md
+CLAUDE.local.md
 .llm/
 thoughts/
 nohup.out

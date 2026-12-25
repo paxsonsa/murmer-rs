@@ -26,8 +26,7 @@
 # `listing_backfill_order_is_deterministic` sim test is the one automated guard.
 # Keep decision-path registries as BTreeMap (see receptionist `entries`).
 #
-# This is a check script, not yet auto-wired into CI — run it from a pre-commit
-# hook or a CI step. It is intended to gate, but only gates where it is invoked.
+# CI runs this in the Determinism job.
 
 set -uo pipefail
 cd "$(dirname "$0")/.."
