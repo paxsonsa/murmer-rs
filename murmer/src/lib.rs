@@ -14,7 +14,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! murmer = "0.1"
+//! murmer = "0.5"
 //! serde = { version = "1", features = ["derive"] }
 //! tokio = { version = "1", features = ["full"] }
 //! ```
