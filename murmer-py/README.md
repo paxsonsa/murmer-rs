@@ -6,13 +6,19 @@ This is a first cut. Python actors can only talk to other Python actors, not Rus
 
 ## Install it
 
-It isn't on PyPI yet, so pip builds it from source. You need [Rust](https://rustup.rs) and Python 3.10 or newer. The build takes a minute or two.
+You need Python 3.10 or newer.
+
+```sh
+pip install murmer
+```
+
+If there's no wheel for your platform, pip builds it from source and you need [Rust](https://rustup.rs) too. To install the latest code from `main`, run this:
 
 ```sh
 pip install "murmer @ git+https://github.com/paxsonsa/murmer-rs#subdirectory=murmer-py"
 ```
 
-If you have the repo checked out, `pip install ./murmer-py` does the same thing.
+If you have the repo checked out, `pip install ./murmer-py` installs that.
 
 ## An actor
 
