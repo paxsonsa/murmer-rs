@@ -61,6 +61,7 @@ The [determinism chapter](book/src/simulation-determinism.md) has the reasons.
 - Nothing compiles the Rust snippets in the book and the API docs, because they're marked `ignore`. If you change one, compile it yourself.
 - The longer Python snippets in the book come from `murmer-py/examples/`, which the tests run. A new example needs its expected output in `murmer-py/tests/test_examples.py`.
 - If you change something users can see, update the book and add a line under `## Unreleased` in `CHANGELOG.md`. Add that heading if it's missing.
+- `skills/murmer/SKILL.md` teaches other people's coding agents to use murmer. Update it when you change how something is used. CI runs its examples.
 
 ## Commits and releases
 
