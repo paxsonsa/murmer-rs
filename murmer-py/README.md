@@ -43,7 +43,7 @@ async def main():
 asyncio.run(main())
 ```
 
-The [Python chapter](https://paxsonsa.github.io/murmer-rs/python.html) of the book covers clusters, async handlers, errors and the rest. There are scripts you can run in [`examples/`](https://github.com/paxsonsa/murmer-rs/tree/main/murmer-py/examples).
+The [Python chapter](https://paxsonsa.github.io/murmer-rs/python.html) of the book covers clusters, async handlers, actors in their own process, errors and the rest. There are scripts you can run in [`examples/`](https://github.com/paxsonsa/murmer-rs/tree/main/murmer-py/examples).
 
 ## Work on it
 
@@ -65,4 +65,4 @@ uv run pytest
 
 murmer identifies actors by their Rust type. One Rust actor type, `PyActor`, hosts every Python actor. It has a single message that carries a handler name and a payload of bytes. That message goes through murmer's normal `#[handlers]` macro, so Python actors use the same mailbox, supervisor, QUIC streams and registry replication as Rust actors. I didn't have to change anything in the `murmer` crate.
 
-I kept the Rust half small. It is `src/lib.rs`. The decorator, codecs, endpoint proxy and error types are plain Python in `python/murmer/__init__.py`.
+I kept the Rust half small. It is `src/lib.rs`. The decorator, codecs, endpoint proxy and error types are plain Python in `python/murmer/__init__.py`. `start_process` is in `_process.py` next to it. It registers the actor in your process and passes the calls to the other one over a pipe, so the Rust side can't tell the difference.

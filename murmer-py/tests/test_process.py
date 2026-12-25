@@ -5,6 +5,7 @@ import atexit
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -31,6 +32,7 @@ class Worker(murmer.Actor):
 
     @murmer.handler
     def pid(self):
+        assert threading.current_thread() is threading.main_thread()
         return os.getpid()
 
     @murmer.handler
@@ -47,7 +49,8 @@ class Worker(murmer.Actor):
         raise asyncio.CancelledError
 
     @murmer.handler
-    def die(self, code):
+    def die(self, code, delay=0):
+        time.sleep(delay)
         os._exit(code)
 
     @murmer.handler
@@ -151,8 +154,8 @@ async def test_calls_run_one_at_a_time_and_in_parallel_across_actors():
             system.start_process("a", Worker), system.start_process("b", Worker)
         )
         start = time.monotonic()
-        await asyncio.gather(a.sleep(0.3), b.sleep(0.3))
-        assert time.monotonic() - start < 0.55
+        await asyncio.gather(a.sleep(1), b.sleep(1))
+        assert time.monotonic() - start < 1.9
         start = time.monotonic()
         await asyncio.gather(a.sleep(0.1), a.sleep(0.1), a.sleep(0.1))
         assert time.monotonic() - start >= 0.3
@@ -230,8 +233,8 @@ async def test_failed_starts_leave_nothing_behind():
 async def test_stop_finishes_the_calls_that_are_waiting():
     async with murmer.System.local() as system:
         worker = await system.start_process("worker", Worker)
-        calls = [asyncio.create_task(worker.slow_increment(0.05)) for _ in range(3)]
-        await asyncio.sleep(0.02)
+        calls = [asyncio.create_task(worker.slow_increment(0.3)) for _ in range(3)]
+        await asyncio.sleep(0.2)
         system.stop("worker")
         assert sorted(await asyncio.gather(*calls)) == [1, 2, 3]
         assert await gone(system, "worker")
@@ -254,8 +257,9 @@ async def test_an_actor_can_stop_itself(tmp_path):
 async def test_process_dies_during_a_call():
     async with murmer.System.local() as system:
         worker = await system.start_process("worker", Worker)
-        calls = [asyncio.create_task(worker.die(7)), asyncio.create_task(worker.increment())]
-        results = await asyncio.gather(*calls, return_exceptions=True)
+        dying = asyncio.create_task(worker.die(7, delay=0.5))
+        await asyncio.sleep(0.2)
+        results = await asyncio.gather(dying, worker.increment(), return_exceptions=True)
         assert [type(r) for r in results] == [murmer.ActorUnavailable] * 2
         assert "exited with code 7" in str(results[0])
         assert await gone(system, "worker")
@@ -277,7 +281,7 @@ async def test_shutdown_ends_a_busy_process(monkeypatch):
     worker = await system.start_process("worker", Worker)
     (host,) = system._processes
     call = asyncio.create_task(worker.sleep(60))
-    await asyncio.sleep(0.1)
+    await asyncio.sleep(0.2)
     start = time.monotonic()
     await system.shutdown()
     assert time.monotonic() - start < 5

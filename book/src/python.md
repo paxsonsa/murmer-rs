@@ -155,39 +155,60 @@ It matters when a handler keeps a CPU core busy for a while. An actor handles on
 |---|---|
 | Waits on a network, a disk or a database | Start more actors in the same process. |
 | Does heavy work in a library that releases Python's lock (the GIL), like a lot of NumPy | Start more actors in the same process, and use regular `def` handlers. |
-| Does heavy work in Python code | Start each actor in its own process. |
+| Does heavy work in Python code | Start each actor in its own process with `start_process`. |
 
 The `def` in the second row matters. Regular handlers run on worker threads, so they can run at the same time once the library lets go of the lock. Async handlers all share your event loop's thread, so heavy work in one holds up everything else on the loop. I timed four big NumPy sorts on my Mac. Going from one actor to four made them 3.8 times faster with `def` handlers and no faster with `async def`.
 
+### An actor in its own process
+
+```python
+report = await system.start_process("report", ReportBuilder, "a4")
+print(await report.build())
+```
+
+Pass the class and its arguments. The new process creates the actor, so you can't hand it an instance like you do with `start`. After that you use it like any other actor. It keeps its state on `self`, other nodes can call it, and its handlers can call other actors through `self.ctx.system`.
+
+A single job won't finish any sooner this way. What you get is a program that stays responsive while the job runs. With a heavy actor in the same process, a small call to a different actor took 27 ms on my Mac. With the heavy one in its own process, it took 0.14 ms.
+
+It costs about 16 MB of memory and 55 ms to start each process. Calling the actor takes about twice as long, 0.14 ms where a normal call takes 0.07 ms. If your handlers are quick or mostly wait, stick with `system.start`.
+
+A few things to know before you use it:
+
+- Your script needs an `if __name__ == "__main__":` guard, because the new process imports it too.
+- The class has to be importable from a file. You can't define it inside a function or in the REPL. The arguments have to work with pickle.
+- The constructor and every handler run on the new process's main thread.
+- If the constructor raises, `start_process` raises a `HandlerError`.
+- If the process dies, calls to the actor raise `ActorUnavailable`. murmer doesn't restart it, because its state is gone.
+- When you call `shutdown` or your program exits, a process that's still working gets 5 seconds to finish its call. Then murmer kills it.
+- The actor can't start other actors or shut the system down.
+
 ### Spreading work across processes
 
-This is for the last row of the table. Each worker runs in its own process, and the cluster connects them.
-
-You have to start the worker processes yourself for now, and decide which worker gets which job. Rust has a [router](./discovery.md#routing) that picks the worker for you, but you can't use it from Python yet.
-
-`examples/worker_pool.py` does this to count primes. Each worker process joins the cluster and starts one actor:
+To finish a big job sooner, split it between several actors that each have their own process. `examples/worker_pool.py` does this to count primes:
 
 ```python
 {{#include ../../murmer-py/examples/worker_pool.py:worker}}
 ```
 
-The main process gives each worker a chunk of numbers, and another one when it finishes:
+Each worker gets a chunk of numbers, and another one when it finishes:
 
 ```python
 {{#include ../../murmer-py/examples/worker_pool.py:pool}}
 ```
 
-On my Mac, counting the primes below 2,000,000 takes 8.5 seconds with one worker and 2.6 seconds with four.
+On my Mac, counting the primes below 2,000,000 takes 7.9 seconds with one worker and 2.2 seconds with four.
 
-The example starts its workers on the same machine. `run_pool` only knows their labels, so it works the same if you start them on other machines.
+You decide which worker gets which job. Rust has a [router](./discovery.md#routing) that can do that for you, but you can't use it from Python yet.
+
+`run_pool` only needs endpoints. If one machine isn't enough, start workers on other nodes and get their endpoints with `wait_for`.
 
 ## Errors
 
 | Exception | What happened |
 |---|---|
-| `murmer.HandlerError` | The handler raised. `type_name`, `message` and `traceback` describe the original exception as text. |
+| `murmer.HandlerError` | The handler raised, or the constructor did in `start_process`. `type_name`, `message` and `traceback` describe the original exception as text. |
 | `murmer.UnknownHandler` | The actor has no handler with that name. |
-| `murmer.ActorUnavailable` | The actor has stopped, or its node is gone. |
+| `murmer.ActorUnavailable` | The actor has stopped, its own process died, or its node is gone. |
 | `murmer.MurmerError` | The base class for the others. You get it directly if the connection breaks or a remote actor stops while you're calling it. |
 
 To catch every way of losing an actor, catch `HandlerError` first and then `MurmerError`:
