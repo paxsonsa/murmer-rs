@@ -51,17 +51,21 @@ def test_exit_with_calls_running(call):
 
 def test_exit_waits_for_a_running_handler():
     done = run("""
-import asyncio, time, murmer
+import asyncio, threading, time, murmer
+
+started = threading.Event()
 
 class A(murmer.Actor):
     @murmer.handler
     def slow(self):
+        started.set()
         time.sleep(0.3)
         print("finished")
 
 async def main():
     call = asyncio.create_task(murmer.System.local().start("a", A()).slow())
-    await asyncio.sleep(0.05)
+    while not started.is_set():
+        await asyncio.sleep(0.01)
 
 asyncio.run(main())
 """)

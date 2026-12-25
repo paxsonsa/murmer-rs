@@ -234,7 +234,7 @@ async def test_stop_finishes_the_calls_that_are_waiting():
     async with murmer.System.local() as system:
         worker = await system.start_process("worker", Worker)
         calls = [asyncio.create_task(worker.slow_increment(0.3)) for _ in range(3)]
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(0.5)
         system.stop("worker")
         assert sorted(await asyncio.gather(*calls)) == [1, 2, 3]
         assert await gone(system, "worker")
@@ -257,8 +257,8 @@ async def test_an_actor_can_stop_itself(tmp_path):
 async def test_process_dies_during_a_call():
     async with murmer.System.local() as system:
         worker = await system.start_process("worker", Worker)
-        dying = asyncio.create_task(worker.die(7, delay=0.5))
-        await asyncio.sleep(0.2)
+        dying = asyncio.create_task(worker.die(7, delay=1))
+        await asyncio.sleep(0.5)
         results = await asyncio.gather(dying, worker.increment(), return_exceptions=True)
         assert [type(r) for r in results] == [murmer.ActorUnavailable] * 2
         assert "exited with code 7" in str(results[0])
@@ -320,6 +320,7 @@ class A(murmer.Actor):
 
     @murmer.handler
     def slow(self, seconds):
+        open("started", "w").close()
         time.sleep(seconds)
         print("finished", flush=True)
 
@@ -327,22 +328,30 @@ async def main():
     system = murmer.System.local()
     a = await system.start_process("a", A)
     print(await a.pid() != os.getpid(), flush=True)
-    {body}
+{body}
 
 {start}
 """
 GUARDED = 'if __name__ == "__main__":\n    asyncio.run(main())'
 
 
-def launch(tmp_path, body="pass", start=GUARDED, patch=""):
+CALL = """
+    call = asyncio.create_task(a.slow({}))
+    while not os.path.exists("started"):
+        await asyncio.sleep(0.01)
+"""
+
+
+def launch(tmp_path, body="", start=GUARDED, patch=""):
     script = tmp_path / "script.py"
     script.write_text(SCRIPT.format(body=body, start=start, patch=patch))
     return subprocess.Popen(
-        [sys.executable, script], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        [sys.executable, script],
+        cwd=tmp_path,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
     )
-
-
-CALL = "call = asyncio.create_task(a.slow({})); await asyncio.sleep(0.2)"
 
 
 def test_exit_without_shutdown(tmp_path):
@@ -366,7 +375,7 @@ def test_exit_kills_a_long_call(tmp_path):
 
 
 def test_killing_the_program_ends_its_processes(tmp_path):
-    program = launch(tmp_path, CALL.format(60) + "; print('busy', flush=True); await call")
+    program = launch(tmp_path, CALL.format(60) + "    print('busy', flush=True); await call")
     assert [program.stdout.readline() for _ in range(2)] == ["True\n", "busy\n"]
     program.kill()
     # The actor's process shares these pipes, so this only returns once it exits.
