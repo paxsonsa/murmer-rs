@@ -158,7 +158,7 @@ async def test_calls_run_one_at_a_time_and_in_parallel_across_actors():
         assert time.monotonic() - start < 1.9
         start = time.monotonic()
         await asyncio.gather(a.sleep(0.1), a.sleep(0.1), a.sleep(0.1))
-        assert time.monotonic() - start >= 0.3
+        assert time.monotonic() - start > 0.25  # Windows clocks can be 16 ms off
 
 
 async def test_context():
