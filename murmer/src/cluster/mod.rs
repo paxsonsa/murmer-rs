@@ -1365,18 +1365,13 @@ mod tests {
             .await
             .unwrap();
 
-        // Wait for the connection to establish (discovery fires, connect happens)
-        let net_a = &system_a.net;
-        poll_until(Duration::from_secs(5), || async {
-            !net_a.connected_nodes().await.is_empty()
-        })
-        .await;
-
-        // Both should see each other
-        let a_peers = system_a.net.connected_nodes().await;
-        let b_peers = system_b.net.connected_nodes().await;
-        assert!(!a_peers.is_empty(), "A should have peers");
-        assert!(!b_peers.is_empty(), "B should have peers");
+        // Both should see each other. One side can be a moment behind the other.
+        for system in [&system_a, &system_b] {
+            poll_until(Duration::from_secs(5), || async {
+                !system.net.connected_nodes().await.is_empty()
+            })
+            .await;
+        }
 
         system_a.shutdown().await;
         system_b.shutdown().await;

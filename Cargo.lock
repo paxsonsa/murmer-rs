@@ -1893,7 +1893,7 @@ dependencies = [
 
 [[package]]
 name = "murmer"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "async-trait",
  "bincode",
@@ -1920,7 +1920,7 @@ dependencies = [
 
 [[package]]
 name = "murmer-cluster-tests"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "bincode",
  "iroh",
@@ -1934,7 +1934,7 @@ dependencies = [
 
 [[package]]
 name = "murmer-examples"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "bincode",
  "iroh",
@@ -1948,7 +1948,7 @@ dependencies = [
 
 [[package]]
 name = "murmer-macros"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "proc-macro2",
  "quote",
