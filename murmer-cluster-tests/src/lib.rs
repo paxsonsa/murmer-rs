@@ -7,6 +7,13 @@
 
 pub mod actors;
 
+/// Compiles the Rust examples in the agent skill, and runs the ones that aren't
+/// `no_run`. `cargo test --doc` checks them, and nextest doesn't. The Python ones
+/// are in `murmer-py/tests/test_skill.py`.
+#[cfg(doctest)]
+#[doc = include_str!("../../skills/murmer/SKILL.md")]
+struct SkillExamples;
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::Duration;

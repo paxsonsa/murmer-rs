@@ -1,0 +1,10 @@
+I want to use murmer, an actor framework for Rust and Python, in this project.
+
+1. Read https://raw.githubusercontent.com/paxsonsa/murmer-rs/main/skills/murmer/SKILL.md
+   and follow it.
+2. Look at my project. Then ask me what the actors should do, and whether they
+   need to run on more than one machine. Wait for my answer.
+3. Add murmer, write one small actor with a test, and run the test.
+4. Show me what you changed and how to run it.
+
+If something fails, show me the error. Don't guess at the API.

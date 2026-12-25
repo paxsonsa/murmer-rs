@@ -1,0 +1,18 @@
+{
+  "name": "murmer",
+  "description": "Skills for working with murmer, a distributed actor framework",
+  "owner": {
+    "name": "Andrew Paxson"
+  },
+  "plugins": [
+    {
+      "name": "murmer",
+      "description": "Teaches your agent to write actors with murmer, in Rust or Python",
+      "source": "./skills/murmer",
+      "strict": false,
+      "skills": [
+        "./"
+      ]
+    }
+  ]
+}
