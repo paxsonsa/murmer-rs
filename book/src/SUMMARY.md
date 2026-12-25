@@ -3,6 +3,7 @@
 [Introduction](./introduction.md)
 
 - [Getting Started](./getting-started.md)
+- [Coding Agents](./coding-agents.md)
 - [Actors and Messages](./actors-and-messages.md)
 - [Discovery](./discovery.md)
 - [Supervision](./supervision.md)

@@ -34,6 +34,8 @@ jobs:
       - uses: taiki-e/install-action@nextest
       - run: cargo nextest run --workspace
       - run: cargo nextest run --workspace --all-features
+      # nextest skips doc tests. This checks the Rust examples in the agent skill.
+      - run: cargo test --doc -p murmer-cluster-tests
 
   # The deterministic-simulation suites. These run the sim runtime + the
   # multi-node fault rig and never ran under the default-feature `test` job,

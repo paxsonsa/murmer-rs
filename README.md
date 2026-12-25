@@ -105,6 +105,10 @@ let remote = system.lookup::<Counter>("counter/on-other-node").unwrap();
 remote.get_count().await?;  // transparently serialized over QUIC
 ```
 
+## Use it with a coding agent
+
+There's a [prompt you can paste](https://paxsonsa.github.io/murmer-rs/coding-agents.html) into Claude Code, Codex, Cursor or another agent to get started, and a skill you can install.
+
 ## Edge Clients
 
 Not everything that talks to your cluster needs to join it. Use `MurmerClient` to connect from a REST gateway, CLI tool, or test runner and call public actors directly:

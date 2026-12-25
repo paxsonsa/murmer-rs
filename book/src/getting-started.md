@@ -131,7 +131,7 @@ fn method_name(
 - **`ctx: &ActorContext<Self>`** — provides access to the system, receptionist, the actor's own label, and methods like `ctx.watch()` for actor monitoring. Prefix with `_` if unused.
 - **`state: &mut State`** — the actor's mutable state.
 - **Additional parameters** — each one becomes a field on the generated message struct. `fn increment(... amount: i64)` generates `Increment { pub amount: i64 }`.
-- **Return type** — becomes the message's `Result` type. Handlers must return a value (not `()`).
+- **Return type** — becomes the message's `Result` type. It needs `Serialize` and `Deserialize`. A handler with nothing to return can leave it out.
 
 ### What gets generated
 
