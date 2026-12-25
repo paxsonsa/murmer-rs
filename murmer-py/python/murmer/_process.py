@@ -1,0 +1,333 @@
+"""Runs an actor in its own process. ``System.start_process`` is the way in.
+
+The actor is registered in this process like any other one. Its ``ProcessHost``
+passes each call down a pipe, and ``_run`` answers it in the child process. The
+messages are tuples that start with one of these:
+
+    to the child:    call, answer, exit
+    to the parent:   ready, reply, lookup, ask, stop
+
+The child is not a cluster node. When its actor calls another actor, the request
+goes back up the pipe and the parent makes the call.
+
+Each end of the pipe has a thread that does nothing but read, so neither side can
+block the other by not listening.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import atexit
+import contextlib
+import itertools
+import multiprocessing
+import os
+import queue
+import signal
+import threading
+import time
+import traceback
+from concurrent.futures import Future
+from multiprocessing.connection import Connection, wait
+from typing import Any, Callable, Iterable
+
+from . import (
+    _UNAVAILABLE,
+    ActorUnavailable,
+    Codec,
+    HandlerError,
+    MurmerError,
+    System,
+    _encode_error,
+    _encode_exception,
+    _Host,
+)
+
+# Forking would copy this process while tokio's threads are running in it.
+_SPAWN = multiprocessing.get_context("spawn")
+
+# How long a process gets to finish its current call when the system shuts down
+# or the program exits.
+GRACE = 5.0
+
+# What a child knows about the system without asking.
+_FACTS = ("is_clustered", "node_id", "local_addr", "endpoint_id", "seed_addr")
+
+_running: set[ProcessHost] = set()
+
+
+class _Pipe:
+    """One end of the pipe. Any thread can send, but only one may receive."""
+
+    def __init__(self, connection: Connection) -> None:
+        self.connection = connection
+        self._sending = threading.Lock()
+
+    def send(self, *message: Any) -> None:
+        with self._sending:
+            self.connection.send(message)
+
+
+def _settle(future: Future, result: Any) -> None:
+    """Finish ``future``, unless whoever was waiting has given up."""
+    if future.set_running_or_notify_cancel():
+        if isinstance(result, BaseException):
+            future.set_exception(result)
+        else:
+            future.set_result(result)
+
+
+# =============================================================================
+# The parent's side
+# =============================================================================
+
+
+class ProcessHost:
+    """Stands in for ``_Host`` when the actor is in another process."""
+
+    def __init__(
+        self, system: System, label: str, factory: Callable, args: tuple, kwargs: dict
+    ) -> None:
+        self._system = system
+        self._label = label
+        self._loop = asyncio.get_running_loop()
+        self._replies: queue.SimpleQueue[bytes | None] = queue.SimpleQueue()
+        self._registered = False
+        self._closing = False
+        self._gone = False
+        self.ready: Future[None] = Future()
+
+        ours, theirs = _SPAWN.Pipe()
+        self._pipe = _Pipe(ours)
+        facts = {name: getattr(system, name) for name in _FACTS}
+        self.process = _SPAWN.Process(
+            target=_main,
+            args=(theirs, facts, system._codec, label, factory, args, kwargs),
+            name=f"murmer {label}",
+            daemon=True,
+        )
+        try:
+            self.process.start()
+        finally:
+            theirs.close()
+
+        self.reader = threading.Thread(target=self._read, name=f"murmer {label}", daemon=True)
+        system._processes.add(self)
+        _running.add(self)
+        self.reader.start()
+
+    def _murmer_dispatch(self, method: str, payload: bytes) -> bytes:
+        # If the process is gone, the reader has left a None in the queue.
+        with contextlib.suppress(OSError):
+            self._pipe.send("call", method, payload)
+        reply = self._replies.get()
+        if reply is None:
+            self._replies.put(None)
+            return _encode_error(_UNAVAILABLE, self._exited())
+        return reply
+
+    def _murmer_stopped(self) -> None:
+        self.close()
+
+    def registered(self) -> None:
+        """The actor is in the registry now, so take it out if the process dies."""
+        self._registered = True
+        if self._gone:
+            self._system.stop(self._label)
+
+    def close(self) -> None:
+        """Ask the process to exit once it finishes its current call."""
+        self._closing = True
+        with contextlib.suppress(OSError):
+            self._pipe.send("exit")
+
+    def kill(self) -> None:
+        self._closing = True
+        self.process.kill()
+
+    def _exited(self) -> str:
+        return f"the process for {self._label!r} exited with code {self.process.exitcode}"
+
+    def _read(self) -> None:
+        pipe = self._pipe.connection
+        with contextlib.suppress(EOFError, OSError):
+            # On Windows the pipe stays open if the process dies before it picks up
+            # its end, so watch the process too until the first message.
+            if pipe in wait([pipe, self.process.sentinel]):
+                while True:
+                    kind, *rest = pipe.recv()
+                    getattr(self, f"_on_{kind}")(*rest)
+
+        self.process.join()
+        self._gone = True
+        self._system._processes.discard(self)
+        _running.discard(self)
+        self._replies.put(None)
+        if not self.ready.done():
+            _settle(self.ready, MurmerError(f"{self._exited()} before the actor started"))
+        if self._registered and not self._closing:
+            self._system.stop(self._label)
+
+    def _on_ready(self, *error: str) -> None:
+        _settle(self.ready, HandlerError(*error) if error else None)
+
+    def _on_reply(self, reply: bytes) -> None:
+        self._replies.put(reply)
+
+    def _on_stop(self, label: str) -> None:
+        self._system.stop(label)
+
+    def _on_lookup(self, request: int, label: str) -> None:
+        self._answer(request, self._system.lookup(label) is not None)
+
+    def _on_ask(self, request: int, label: str, method: str, payload: bytes) -> None:
+        ask = self._ask(request, label, method, payload)
+        try:
+            asyncio.run_coroutine_threadsafe(ask, self._loop)
+        except RuntimeError as exc:  # The loop has closed.
+            ask.close()
+            self._answer(request, MurmerError(str(exc)))
+
+    async def _ask(self, request: int, label: str, method: str, payload: bytes) -> None:
+        answer: Any
+        endpoint = self._system.lookup(label)
+        try:
+            if endpoint is None:
+                raise ActorUnavailable(f"no actor {label!r}")
+            answer = await endpoint._raw.call(method, payload)
+        except MurmerError as exc:
+            answer = exc
+        # A big answer takes a while to send, so keep it off the event loop.
+        await asyncio.to_thread(self._answer, request, answer)
+
+    def _answer(self, request: int, answer: Any) -> None:
+        with contextlib.suppress(OSError):
+            self._pipe.send("answer", request, answer)
+
+
+def close_all(hosts: Iterable[ProcessHost]) -> None:
+    """End these processes. Blocks for up to ``GRACE`` seconds if they're busy."""
+    hosts = list(hosts)
+    for host in hosts:
+        host.close()
+    deadline = time.monotonic() + GRACE
+    for host in hosts:
+        host.reader.join(max(0.0, deadline - time.monotonic()))
+    for host in hosts:
+        if host.reader.is_alive():
+            host.kill()
+    for host in hosts:
+        host.reader.join()
+
+
+# The last hook registered runs first, so this frees any thread that is waiting on
+# a process before the native side waits for that thread.
+atexit.register(close_all, _running)
+
+
+# =============================================================================
+# The child's side
+# =============================================================================
+
+
+class _Parent:
+    """The system as the child sees it. Stands in for the native ``System``."""
+
+    def __init__(self, pipe: _Pipe, facts: dict[str, Any]) -> None:
+        self._pipe = pipe
+        self._ids = itertools.count()
+        self._waiting: dict[int, Future] = {}
+        self.__dict__.update(facts)
+
+    def lookup(self, label: str) -> _ParentEndpoint | None:
+        found = self.request("lookup", label).result()
+        return _ParentEndpoint(self, label) if found else None
+
+    def stop(self, label: str) -> None:
+        self._pipe.send("stop", label)
+
+    def request(self, kind: str, *rest: Any) -> Future:
+        request, future = next(self._ids), Future()
+        self._waiting[request] = future
+        self._pipe.send(kind, request, *rest)
+        return future
+
+    def answered(self, request: int, answer: Any) -> None:
+        _settle(self._waiting.pop(request), answer)
+
+
+class _ParentEndpoint:
+    """Stands in for the native ``Endpoint``."""
+
+    def __init__(self, parent: _Parent, label: str) -> None:
+        self._parent = parent
+        self._label = label
+
+    def call(self, method: str, payload: bytes) -> asyncio.Future:
+        return asyncio.wrap_future(self._parent.request("ask", self._label, method, payload))
+
+
+class _ChildSystem(System):
+    """What ``ctx.system`` is for an actor in its own process."""
+
+    def start(self, *args: Any, **kwargs: Any) -> Any:
+        raise MurmerError("an actor in its own process can't start other actors")
+
+    async def start_process(self, *args: Any, **kwargs: Any) -> Any:
+        raise MurmerError("an actor in its own process can't start other actors")
+
+    async def shutdown(self) -> None:
+        raise MurmerError("an actor in its own process can't shut the system down")
+
+
+def _main(connection: Connection, *args: Any) -> None:
+    # Ctrl+C reaches every process in the terminal. Let the parent handle it.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    asyncio.run(_run(_Pipe(connection), *args))
+
+
+async def _run(
+    pipe: _Pipe,
+    facts: dict[str, Any],
+    codec: Codec,
+    label: str,
+    factory: Callable,
+    args: tuple,
+    kwargs: dict,
+) -> None:
+    parent = _Parent(pipe, facts)
+    calls: asyncio.Queue[tuple[str, bytes] | None] = asyncio.Queue()
+    threading.Thread(
+        target=_listen, args=(pipe, parent, asyncio.get_running_loop(), calls), daemon=True
+    ).start()
+
+    try:
+        host = _Host(factory(*args, **kwargs), label, _ChildSystem(parent, codec))
+    except Exception as exc:
+        pipe.send("ready", type(exc).__qualname__, str(exc), traceback.format_exc())
+        return
+    pipe.send("ready")
+
+    while (call := await calls.get()) is not None:
+        reply = host._murmer_dispatch(*call)
+        if not isinstance(reply, bytes):
+            try:
+                reply = await reply
+            except asyncio.CancelledError as exc:
+                reply = _encode_exception(exc)
+        pipe.send("reply", reply)
+
+
+def _listen(
+    pipe: _Pipe, parent: _Parent, loop: asyncio.AbstractEventLoop, calls: asyncio.Queue
+) -> None:
+    while True:
+        try:
+            kind, *rest = pipe.connection.recv()
+        except (EOFError, OSError):
+            # The parent is gone, so nobody wants what the actor is working on.
+            os._exit(1)
+        if kind == "answer":
+            parent.answered(*rest)
+        else:
+            loop.call_soon_threadsafe(calls.put_nowait, tuple(rest) if kind == "call" else None)

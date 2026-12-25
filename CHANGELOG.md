@@ -2,6 +2,12 @@
 
 Notes for v0.4.1 and earlier are on the [releases page](https://github.com/paxsonsa/murmer-rs/releases).
 
+## Unreleased
+
+### Added
+
+- Python: `await system.start_process("report", ReportBuilder)` runs an actor in its own process. Use it for heavy work in Python code, so it can't slow the rest of your program down. ([#83](https://github.com/paxsonsa/murmer-rs/pull/83))
+
 ## 0.5.1
 
 This release is all about Python. The Rust crates are the same as 0.5.0 apart from the version number.

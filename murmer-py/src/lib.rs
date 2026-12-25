@@ -228,9 +228,24 @@ pub struct PyActor;
 pub struct PyActorState {
     /// The Python-side host object. It must expose
     /// `_murmer_dispatch(method: str, payload: bytes)` returning either `bytes`
-    /// (sync handler) or an awaitable resolving to `bytes` (async handler).
+    /// (sync handler) or an awaitable resolving to `bytes` (async handler), and
+    /// `_murmer_stopped()`.
     host: Arc<Py<PyAny>>,
     event_loop: EventLoop,
+}
+
+/// The supervisor drops the state once the actor has handled its last message,
+/// however it was stopped.
+impl Drop for PyActorState {
+    fn drop(&mut self) {
+        let host = self.host.clone();
+        RUNTIME.spawn(with_python(move |py| {
+            let host = host.bind(py);
+            if let Err(e) = host.call_method0("_murmer_stopped") {
+                e.write_unraisable(py, Some(host));
+            }
+        }));
+    }
 }
 
 impl Actor for PyActor {
