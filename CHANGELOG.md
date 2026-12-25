@@ -2,11 +2,19 @@
 
 Notes for v0.4.1 and earlier are on the [releases page](https://github.com/paxsonsa/murmer-rs/releases).
 
-## Unreleased
+## 0.5.2
+
+The new feature here is for Python. In the Rust crates, only the docs changed.
 
 ### Added
 
 - Python: `await system.start_process("report", ReportBuilder)` runs an actor in its own process. Use it for heavy work in Python code, so it can't slow the rest of your program down. ([#83](https://github.com/paxsonsa/murmer-rs/pull/83))
+- There's a skill that teaches coding agents to use murmer, and a prompt you can paste to get one started. See [Coding Agents](https://paxsonsa.github.io/murmer-rs/coding-agents.html) in the book. ([#85](https://github.com/paxsonsa/murmer-rs/pull/85))
+
+### Fixed
+
+- The front page on docs.rs told you to install version 0.1. ([#84](https://github.com/paxsonsa/murmer-rs/pull/84))
+- The book said a Rust handler has to return a value. It doesn't. ([#85](https://github.com/paxsonsa/murmer-rs/pull/85))
 
 ## 0.5.1
 
