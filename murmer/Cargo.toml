@@ -27,6 +27,8 @@ required-features = ["cli"]
 
 [dependencies]
 bincode = { workspace = true }
+rmp-serde = { workspace = true }
+rmpv = { workspace = true }
 serde = { workspace = true }
 tokio = { workspace = true }
 

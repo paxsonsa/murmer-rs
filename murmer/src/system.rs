@@ -36,7 +36,7 @@ use crate::lifecycle::{ActorFactory, RestartConfig, RestartPolicy};
 use crate::listing::{Listing, ReceptionKey};
 use crate::ready::ReadyHandle;
 use crate::receptionist::{ActorEvent, Receptionist};
-use crate::{Actor, Endpoint, RemoteDispatch};
+use crate::{Actor, Endpoint, RemoteDispatch, UntypedEndpoint};
 
 /// A unified actor system that can run locally or as part of a cluster.
 ///
@@ -326,6 +326,13 @@ impl System {
     /// ```
     pub fn lookup<A: Actor + 'static>(&self, label: &str) -> Option<Endpoint<A>> {
         self.receptionist().lookup(label)
+    }
+
+    /// Look up an actor of any type by label, to call its handlers by name.
+    ///
+    /// See [`untyped`](crate::untyped).
+    pub fn lookup_untyped(&self, label: &str) -> Option<UntypedEndpoint> {
+        self.receptionist().lookup_untyped(label)
     }
 
     /// Convenience: declare (or idempotently re-assert) a cluster singleton via
