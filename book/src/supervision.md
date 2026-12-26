@@ -101,10 +101,12 @@ The factory is called each time the supervisor needs a new instance. It can carr
 When a supervised actor restarts:
 1. The old actor instance is dropped.
 2. The supervisor creates a new instance via the factory.
-3. The new instance is registered with the receptionist under the same label.
+3. The new instance is registered with the receptionist under the same label, and goes back into its [groups](./discovery.md#reception-keys-and-listings).
 4. Any actors watching the old instance receive a termination notification, but the label remains routable.
 
 This means endpoints held by other actors remain valid through restarts — messages sent during the brief restart window are queued in the supervisor's mailbox and delivered to the new instance.
+
+The actor is out of its groups until the new instance starts. A `WatchedListing` reports it as removed and then added again, and a `Listing` yields it a second time.
 
 ### Deregistration on termination
 

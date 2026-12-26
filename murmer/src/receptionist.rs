@@ -263,13 +263,16 @@ pub(crate) struct DeregisterGuard {
     pub(crate) receptionist: Receptionist,
     pub(crate) label: String,
     pub(crate) reason: Arc<Mutex<TerminationReason>>,
+    /// Filled in on drop with the groups the actor was in, so that a restart can
+    /// put it back.
+    pub(crate) groups: Arc<Mutex<Vec<ErasedReceptionKey>>>,
 }
 
 impl Drop for DeregisterGuard {
     fn drop(&mut self) {
         let reason = self.reason.lock().unwrap().clone();
-        self.receptionist
-            .deregister_with_reason(&self.label, reason);
+        let groups = self.receptionist.remove_actor(&self.label, reason);
+        *self.groups.lock().unwrap() = groups;
     }
 }
 
@@ -452,6 +455,7 @@ impl Receptionist {
             receptionist: self.clone(),
             label: label.to_string(),
             reason: exit_reason.clone(),
+            groups: Arc::default(),
         };
 
         // Build the actor context
@@ -574,6 +578,7 @@ impl Receptionist {
             receptionist: self.clone(),
             label: label.to_string(),
             reason: exit_reason.clone(),
+            groups: Arc::default(),
         };
 
         let ctx = ActorContext {
@@ -675,6 +680,7 @@ impl Receptionist {
             receptionist: self.clone(),
             label: label.to_string(),
             reason: exit_reason.clone(),
+            groups: Arc::default(),
         };
 
         // Build the actor context
@@ -788,11 +794,13 @@ impl Receptionist {
         let (system_tx, system_rx) = mpsc::unbounded_channel::<SystemSignal>();
 
         let exit_reason = Arc::new(Mutex::new(TerminationReason::Stopped));
+        let groups = Arc::new(Mutex::new(Vec::new()));
 
         let guard = DeregisterGuard {
             receptionist: self.clone(),
             label: label.to_string(),
             reason: exit_reason.clone(),
+            groups: groups.clone(),
         };
 
         let ctx = ActorContext {
@@ -932,6 +940,7 @@ impl Receptionist {
                     receptionist: receptionist.clone(),
                     label: label_owned.clone(),
                     reason: exit_reason.clone(),
+                    groups: groups.clone(),
                 };
 
                 let ctx = ActorContext {
@@ -944,7 +953,7 @@ impl Receptionist {
                 };
 
                 // Re-register with the same label and stable channels
-                let entry = ActorEntry {
+                let mut entry = ActorEntry {
                     label: label_owned.clone(),
                     type_id: TypeId::of::<F::Actor>(),
                     actor_type_name: std::any::type_name::<F::Actor>().to_string(),
@@ -959,12 +968,13 @@ impl Receptionist {
                     node_id: node_id.clone(),
                     visibility: Visibility::Internal,
                 };
-                receptionist
-                    .inner
-                    .entries
-                    .lock()
-                    .unwrap()
-                    .insert(label_owned.clone(), entry);
+                {
+                    let mut entries = receptionist.inner.entries.lock().unwrap();
+                    for key in groups.lock().unwrap().drain(..) {
+                        receptionist.add_to_group(&mut entry, &key.id);
+                    }
+                    entries.insert(label_owned.clone(), entry);
+                }
 
                 // The previous incarnation's guard announced a Remove, so peers
                 // have dropped this actor. Announce it again.
@@ -1067,26 +1077,32 @@ impl Receptionist {
     /// Deregister an actor with a specific termination reason.
     /// Fires any watches registered for this actor.
     pub fn deregister_with_reason(&self, label: &str, reason: TerminationReason) {
+        self.remove_actor(label, reason);
+    }
+
+    /// Deregister an actor and return the groups it was in.
+    fn remove_actor(&self, label: &str, reason: TerminationReason) -> Vec<ErasedReceptionKey> {
         // Cancel any pending blip timer
         if let Some(handle) = self.inner.blip_pending.lock().unwrap().remove(label) {
             handle.abort();
         }
 
-        self.remove_entry(label, reason, |_| true);
+        self.remove_entry(label, reason, |_| true)
     }
 
     /// Remove `label` if its entry satisfies `matches`, and tell everyone who
-    /// was following it. The entries lock is held throughout, so a concurrent
-    /// `start` of the same label can't log its Register before our Remove.
+    /// was following it. Returns the groups it was in. The entries lock is held
+    /// throughout, so a concurrent `start` of the same label can't log its
+    /// Register before our Remove.
     fn remove_entry(
         &self,
         label: &str,
         reason: TerminationReason,
         matches: impl FnOnce(&ActorEntry) -> bool,
-    ) {
+    ) -> Vec<ErasedReceptionKey> {
         let mut entries = self.inner.entries.lock().unwrap();
         if !entries.get(label).is_some_and(matches) {
-            return;
+            return Vec::new();
         }
 
         if let Some(entry) = entries.remove(label) {
@@ -1141,7 +1157,9 @@ impl Receptionist {
                 label: entry.label,
                 actor_type: entry.actor_type_name,
             });
+            return entry.keys;
         }
+        Vec::new()
     }
 
     /// Register a watch on an actor. Erlang semantics: if the watched actor
