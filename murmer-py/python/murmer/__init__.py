@@ -22,7 +22,7 @@
 An actor is any object with methods marked ``@handler``. Starting it returns an
 ``Endpoint``. Calling ``endpoint.some_handler(*args)`` sends a message and
 awaits the reply, and it reads the same whether the actor is in this process or
-on another node.
+on another node, and whether it's written in Python or in Rust.
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ import traceback
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Protocol
 
 from . import _murmer as _native
-from ._murmer import ActorUnavailable, MurmerError, init_logging
+from ._murmer import ActorUnavailable, MurmerError, UnknownHandler, init_logging
 
 if TYPE_CHECKING:
     from ._process import ProcessHost
@@ -61,6 +61,8 @@ __all__ = [
 # readable even if the codecs on two nodes disagree.
 _OK = b"\x00"
 _ERR = b"\x01"
+# Only a call to a Rust actor gets this one. The rest of the reply is the reason.
+_WRONG_ARGUMENTS = b"\x02"
 _UNKNOWN_HANDLER = "murmer.UnknownHandler"
 _UNAVAILABLE = "murmer.ActorUnavailable"
 
@@ -71,22 +73,23 @@ _UNAVAILABLE = "murmer.ActorUnavailable"
 
 
 class HandlerError(MurmerError):
-    """A handler raised an exception. The actor keeps running.
+    """A handler raised an exception, or returned an ``Err`` if it's a Rust one.
+    The actor keeps running.
 
     ``type_name``, ``message`` and ``traceback`` describe the original
     exception as text. The exception object itself is not shipped across
     the wire.
+
+    For a Rust handler, ``type_name`` is ``"Err"`` and ``error`` is the value
+    that was in the ``Err``.
     """
 
-    def __init__(self, type_name: str, message: str, tb: str = "") -> None:
+    def __init__(self, type_name: str, message: str, tb: str = "", error: Any = None) -> None:
         super().__init__(f"{type_name}: {message}")
         self.type_name = type_name
         self.message = message
         self.traceback = tb
-
-
-class UnknownHandler(MurmerError):
-    """The actor has no ``@handler`` method with that name."""
+        self.error = error
 
 
 # =============================================================================
@@ -97,7 +100,8 @@ class UnknownHandler(MurmerError):
 class Codec(Protocol):
     """Turns handler arguments and return values into bytes.
 
-    Every node in a cluster has to use the same codec.
+    Every Python node in a cluster has to use the same codec. Calls to Rust actors
+    don't use it. They always send MessagePack.
     """
 
     def dumps(self, obj: Any) -> bytes: ...
@@ -258,11 +262,15 @@ class Endpoint:
     async def ask(self, method: str, *args: Any, **kwargs: Any) -> Any:
         """Call a handler and wait for its reply.
 
+        For a Rust actor, pass every argument by position or every one by name.
+
         Raises ``HandlerError`` if the handler raised, ``UnknownHandler`` if
         there is no such handler, and ``ActorUnavailable`` if the actor has
         stopped or its node is gone. If the connection breaks or a remote actor
         stops during the call, it raises plain ``MurmerError``.
         """
+        if self._raw.is_rust:
+            return await self._ask_rust(method, args, kwargs)
         reply = await self._raw.call(method, self._codec.dumps((args, kwargs)))
         tag, body = reply[:1], reply[1:]
         if tag == _OK:
@@ -275,6 +283,22 @@ class Endpoint:
         if record["type"] == _UNAVAILABLE:
             raise ActorUnavailable(record["message"])
         raise HandlerError(record["type"], record["message"], record["traceback"])
+
+    async def _ask_rust(self, method: str, args: tuple, kwargs: dict[str, Any]) -> Any:
+        if args and kwargs:
+            raise TypeError(
+                f"{method}() is a Rust handler, so pass its arguments all by position "
+                "or all by name"
+            )
+        reply = await self._raw.call(method, _native.pack(kwargs or args))
+        tag, body = reply[:1], reply[1:]
+        if tag == _WRONG_ARGUMENTS:
+            raise HandlerError("TypeError", f"{method}(): {body.decode()}")
+        value = _native.unpack(body)
+        if tag == _OK:
+            return value
+        message = value if isinstance(value, str) else repr(value)
+        raise HandlerError("Err", message, error=value)
 
     def __getattr__(self, name: str) -> Callable[..., Any]:
         if name.startswith("_"):

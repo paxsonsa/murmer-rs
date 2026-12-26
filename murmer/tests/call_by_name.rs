@@ -215,10 +215,10 @@ fn unpack<T: DeserializeOwned>(reply: Result<Vec<u8>, CallError>) -> T {
     rmp_serde::from_slice(&reply.unwrap()).unwrap()
 }
 
-fn rejection(reply: Result<Vec<u8>, CallError>) -> String {
+fn failure(reply: Result<Vec<u8>, CallError>) -> String {
     match reply {
         Err(CallError::Send(e)) => e.to_string(),
-        other => panic!("expected the arguments to be rejected, got {other:?}"),
+        other => panic!("expected the call to fail, got {other:?}"),
     }
 }
 
@@ -277,7 +277,10 @@ fn an_optional_argument_can_be_left_out_by_name() {
 fn wrong_arguments_are_rejected() {
     let mut cluster = cluster();
     let mut rejected = |args: Vec<u8>, handler, expected: &str| {
-        let error = rejection(raw(&mut cluster, "caller", "shop", handler, args));
+        let reply = raw(&mut cluster, "caller", "shop", handler, args);
+        let Err(CallError::WrongArguments(error)) = reply else {
+            panic!("expected WrongArguments, got {reply:?}");
+        };
         assert!(error.contains(expected), "{error:?} lacks {expected:?}");
     };
     rejected(pack(("mug",)), "sell", "invalid length 1");
@@ -361,7 +364,7 @@ fn an_unknown_handler_is_its_own_error() {
 #[test]
 fn a_panic_or_a_stopped_actor_fails_the_call() {
     let mut cluster = cluster();
-    let panicked = rejection(call(&mut cluster, "burn", NONE));
+    let panicked = failure(call(&mut cluster, "burn", NONE));
     assert!(panicked.contains("fire"), "{panicked}");
 
     let endpoint = cluster
@@ -383,7 +386,7 @@ fn a_reply_that_makes_no_sense_is_an_error() {
     let mut cluster = cluster();
     for handler in ["garbled", "empty"] {
         let reply = raw(&mut cluster, "caller", "foreign", handler, pack(NONE));
-        assert!(rejection(reply).starts_with("deserialization failed"));
+        assert!(failure(reply).starts_with("deserialization failed"));
     }
 }
 

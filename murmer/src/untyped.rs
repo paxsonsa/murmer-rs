@@ -83,6 +83,9 @@ pub enum CallError {
     /// or its node runs a murmer version that is too old.
     #[error("no handler named {0:?}")]
     UnknownHandler(String),
+    /// The handler doesn't take these arguments, so it didn't run.
+    #[error("wrong arguments: {0}")]
+    WrongArguments(String),
     /// The handler ran and returned an `Err`. This is what was in it, as
     /// MessagePack.
     #[error("the handler returned an error")]
@@ -114,12 +117,7 @@ impl UntypedEndpoint {
         let reply = self.send(format!("{BY_NAME}{handler}"), args).await;
         let mut reply = reply.map_err(|e| {
             instrument::send_error(&self.actor_type, "call_by_name_failed");
-            match e {
-                SendError::RemoteError(e) if e == unknown(handler) => {
-                    CallError::UnknownHandler(handler.to_string())
-                }
-                e => CallError::Send(e),
-            }
+            refusal(&e, handler).unwrap_or(CallError::Send(e))
         })?;
 
         if reply.is_empty() {
@@ -172,9 +170,19 @@ impl UntypedEndpoint {
     }
 }
 
-/// What a node answers when an actor has no handler with this name.
-fn unknown(handler: &str) -> String {
-    DispatchError::UnknownMessageType(format!("{BY_NAME}{handler}")).to_string()
+/// Whether the actor turned the call down before running the handler. A
+/// [`DispatchError`] crosses the wire as text, so compare it with the text.
+fn refusal(error: &SendError, handler: &str) -> Option<CallError> {
+    let SendError::RemoteError(error) = error else {
+        return None;
+    };
+    let unknown = DispatchError::UnknownMessageType(format!("{BY_NAME}{handler}"));
+    if *error == unknown.to_string() {
+        return Some(CallError::UnknownHandler(handler.to_string()));
+    }
+    let undecodable = DispatchError::DeserializeFailed(String::new()).to_string();
+    let why = error.strip_prefix(&undecodable)?;
+    Some(CallError::WrongArguments(why.to_string()))
 }
 
 // =============================================================================
