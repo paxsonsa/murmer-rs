@@ -60,6 +60,8 @@ while let Some(endpoint) = listing.next().await {
 
 A `Listing<A>` is an async stream that yields endpoints as actors register and deregister against a `ReceptionKey`. It provides both backfill (existing actors) and live updates (new registrations), making it ideal for dynamic pool management.
 
+A group covers the whole cluster. Check an actor in on the node that runs it, and listings on every other node pick it up the next time they sync, which can take up to 5 seconds. When the actor stops or its node goes away, it leaves the group on every node. A private actor's groups stay on its own node.
+
 ## Lifecycle events
 
 Subscribe to all actor registrations and deregistrations across the system:

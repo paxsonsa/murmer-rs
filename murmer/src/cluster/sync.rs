@@ -313,6 +313,7 @@ pub fn apply_remote_ops(
         if let OpType::Register {
             label,
             actor_type_name,
+            key_ids,
             visibility,
             ..
         } = &op.op_type
@@ -339,6 +340,7 @@ pub fn apply_remote_ops(
                     &op.node_id,
                     *visibility,
                 );
+                receptionist.add_to_remote_groups(label, &op.node_id, key_ids);
 
                 // Nodes only write ops for actors they host, so op.node_id is the
                 // actor's home. It is also the key in Transport.connections. If

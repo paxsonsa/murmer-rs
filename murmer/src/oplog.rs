@@ -29,6 +29,8 @@ use crate::receptionist::Visibility;
 /// Operation types recorded in the receptionist's operation log.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum OpType {
+    /// An actor is running. Its node logs this again, with every group the actor
+    /// is in, each time the actor joins one.
     Register {
         label: String,
         actor_type_name: String,

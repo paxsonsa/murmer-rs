@@ -504,7 +504,7 @@ impl Receptionist {
             .insert(label.to_string(), entry);
 
         // Record in oplog (respects blip window if configured)
-        self.record_register_op(label, std::any::type_name::<A>(), &[], Visibility::Internal);
+        self.record_register_op(label);
 
         instrument::actor_started(std::any::type_name::<A>());
         instrument::receptionist_registration();
@@ -621,7 +621,7 @@ impl Receptionist {
             .unwrap()
             .insert(label.to_string(), entry);
 
-        self.record_register_op(label, std::any::type_name::<A>(), &[], visibility);
+        self.record_register_op(label);
 
         instrument::actor_started(std::any::type_name::<A>());
         instrument::receptionist_registration();
@@ -711,7 +711,7 @@ impl Receptionist {
             .insert(label.to_string(), entry);
 
         // Record in oplog (respects blip window if configured)
-        self.record_register_op(label, std::any::type_name::<A>(), &[], Visibility::Internal);
+        self.record_register_op(label);
 
         instrument::actor_started(std::any::type_name::<A>());
         instrument::receptionist_registration();
@@ -825,12 +825,7 @@ impl Receptionist {
             .unwrap()
             .insert(label.to_string(), entry);
 
-        self.record_register_op(
-            label,
-            std::any::type_name::<F::Actor>(),
-            &[],
-            Visibility::Internal,
-        );
+        self.record_register_op(label);
 
         instrument::actor_started(std::any::type_name::<F::Actor>());
         instrument::receptionist_registration();
@@ -973,12 +968,7 @@ impl Receptionist {
 
                 // The previous incarnation's guard announced a Remove, so peers
                 // have dropped this actor. Announce it again.
-                receptionist.record_register_op(
-                    &label_owned,
-                    std::any::type_name::<F::Actor>(),
-                    &[],
-                    Visibility::Internal,
-                );
+                receptionist.record_register_op(&label_owned);
 
                 instrument::actor_restarted(std::any::type_name::<F::Actor>());
                 instrument::receptionist_registration();
@@ -1368,6 +1358,11 @@ impl Receptionist {
     /// actor groups — register several actors with the same key, then
     /// subscribe to the key to discover them all.
     ///
+    /// In a cluster, call this on the node that runs the actor. The other nodes
+    /// learn about it with their next registry sync, unless the actor is
+    /// [`Private`](Visibility::Private). Checking in another node's actor only
+    /// changes this node's view. Repeating a check-in does nothing.
+    ///
     /// # Examples
     ///
     /// ```rust,ignore
@@ -1376,21 +1371,57 @@ impl Receptionist {
     /// receptionist.check_in("worker/1", key.clone());
     /// ```
     pub fn check_in<A: Actor + 'static>(&self, label: &str, key: ReceptionKey<A>) {
-        let erased_key = ErasedReceptionKey {
-            id: key.id.clone(),
-            type_id: TypeId::of::<A>(),
-        };
-
-        // Lock both in consistent order: entries → listing_subscribers
-        let entries = self.inner.entries.lock().unwrap();
-        let Some(entry) = entries.get(label) else {
+        let mut entries = self.inner.entries.lock().unwrap();
+        let Some(entry) = entries.get_mut(label) else {
             return;
         };
-        if entry.type_id != TypeId::of::<A>() {
+        if entry.type_id != TypeId::of::<A>() || !self.add_to_group(entry, &key.id) {
             return;
         }
 
-        // Notify matching listing subscribers
+        // Peers learn an actor's groups from its Register op, so log it again.
+        // If the first one is still waiting out the blip window, it will have
+        // this group in it.
+        if !self.inner.blip_pending.lock().unwrap().contains_key(label) {
+            self.announce(entry);
+        }
+    }
+
+    /// Add another node's actor to the groups that node says it is in. Returns
+    /// `false` if we have no actor from `node_id` under `label`.
+    pub(crate) fn add_to_remote_groups(
+        &self,
+        label: &str,
+        node_id: &str,
+        key_ids: &[String],
+    ) -> bool {
+        let mut entries = self.inner.entries.lock().unwrap();
+        let Some(entry) = entries.get_mut(label) else {
+            return false;
+        };
+        if !matches!(entry.location, EntryLocation::Remote { .. }) || entry.node_id != node_id {
+            return false;
+        }
+        for key_id in key_ids {
+            self.add_to_group(entry, key_id);
+        }
+        true
+    }
+
+    /// Put `entry` in a group and tell the group's listings. Returns `false` if
+    /// it was in the group already.
+    ///
+    /// The caller holds the entries lock, so a listing that is being created
+    /// gets the actor exactly once.
+    fn add_to_group(&self, entry: &mut ActorEntry, key_id: &str) -> bool {
+        if entry.keys.iter().any(|k| k.id == key_id) {
+            return false;
+        }
+        entry.keys.push(ErasedReceptionKey {
+            id: key_id.to_string(),
+            type_id: entry.type_id,
+        });
+
         if self.inner.config.flush_interval.is_some() {
             // Delayed flush mode: buffer the notification
             self.inner
@@ -1398,39 +1429,30 @@ impl Receptionist {
                 .lock()
                 .unwrap()
                 .push(PendingListingNotification {
-                    label: label.to_string(),
-                    key_id: key.id.clone(),
-                    type_id: TypeId::of::<A>(),
+                    label: entry.label.clone(),
+                    key_id: key_id.to_string(),
+                    type_id: entry.type_id,
                 });
         } else {
             // Immediate mode: notify now
             let mut listing_subs = self.inner.listing_subscribers.lock().unwrap();
             listing_subs.retain(|sub| !sub.is_closed());
             for sub in listing_subs.iter() {
-                if sub.key_id() == key.id && sub.actor_type_id() == TypeId::of::<A>() {
+                if sub.key_id() == key_id && sub.actor_type_id() == entry.type_id {
                     sub.try_send_from_entry(entry);
                 }
             }
         }
 
-        // Notify watched listing subscribers (always immediate — no buffering)
-        {
-            let mut watched_subs = self.inner.watched_listing_subscribers.lock().unwrap();
-            watched_subs.retain(|sub| !sub.is_closed());
-            for sub in watched_subs.iter() {
-                if sub.key_id() == key.id && sub.actor_type_id() == TypeId::of::<A>() {
-                    sub.try_send_added(entry);
-                }
+        // Notify watched listing subscribers (always immediate, no buffering)
+        let mut watched_subs = self.inner.watched_listing_subscribers.lock().unwrap();
+        watched_subs.retain(|sub| !sub.is_closed());
+        for sub in watched_subs.iter() {
+            if sub.key_id() == key_id && sub.actor_type_id() == entry.type_id {
+                sub.try_send_added(entry);
             }
         }
-
-        // Must drop entries before mutating it (need mutable borrow)
-        drop(entries);
-
-        // Add key to entry
-        if let Some(e) = self.inner.entries.lock().unwrap().get_mut(label) {
-            e.keys.push(erased_key);
-        }
+        true
     }
 
     /// Get a live listing of actors registered with the given key.
@@ -1597,9 +1619,14 @@ impl Receptionist {
             OpType::Register {
                 label,
                 actor_type_name,
+                key_ids,
                 visibility,
                 ..
             } => {
+                // An actor we already have, logged again because it joined a group
+                if self.add_to_remote_groups(label, &op.node_id, key_ids) {
+                    return true;
+                }
                 // For remote ops, we emit an event but don't create a full entry
                 // (the actual entry would be created by register_remote when
                 // the connection is established).
@@ -1659,88 +1686,69 @@ impl Receptionist {
     // DELAYED FLUSH & BLIP AVOIDANCE
     // =========================================================================
 
-    /// Record a register op, respecting blip window if configured.
-    /// Private actors are never written to the oplog — they exist only on this node.
-    fn record_register_op(
-        &self,
-        label: &str,
-        actor_type_name: &str,
-        key_ids: &[String],
-        visibility: Visibility,
-    ) {
-        // Private actors are never replicated — skip OpLog entirely
-        if visibility == Visibility::Private {
+    /// Announce the actor that was just registered under `label`, once it has
+    /// lived through the blip window if one is configured.
+    fn record_register_op(&self, label: &str) {
+        let Some(window) = self.inner.config.blip_window else {
+            // No blip window: commit immediately
+            if let Some(entry) = self.inner.entries.lock().unwrap().get(label) {
+                self.announce(entry);
+            }
             return;
-        }
+        };
 
-        let blip_window = self.inner.config.blip_window;
-        let origin_addr = self.inner.config.origin_addr.clone();
+        // Blip avoidance: delay the oplog entry
+        let receptionist = self.clone();
+        let label_owned = label.to_string();
+        // Routed through the Runtime seam so the blip debounce is sim-runnable:
+        // a raw tokio::spawn + tokio::time::sleep would panic under SimWorld
+        // (no reactor / no timer driver), and `runtime.sleep` runs on virtual
+        // time under sim. This path is reachable only when a consumer sets a
+        // non-default `blip_window`.
+        let runtime = self.inner.runtime.clone();
+        let sleep_rt = runtime.clone();
 
-        if let Some(window) = blip_window {
-            // Blip avoidance: delay the oplog entry
-            let receptionist = self.clone();
-            let label_owned = label.to_string();
-            let actor_type_name = actor_type_name.to_string();
-            let key_ids = key_ids.to_vec();
+        // Held until the handle is in, so that the task can't finish first and
+        // leave a handle behind that nothing removes.
+        let mut blip_pending = self.inner.blip_pending.lock().unwrap();
+        let handle = runtime.spawn(Box::pin(async move {
+            sleep_rt.sleep(window).await;
 
-            let label_for_insert = label_owned.clone();
-            // Routed through the Runtime seam so the blip debounce is sim-runnable:
-            // a raw tokio::spawn + tokio::time::sleep would panic under SimWorld
-            // (no reactor / no timer driver), and `runtime.sleep` runs on virtual
-            // time under sim. This path is reachable only when a consumer sets a
-            // non-default `blip_window`.
-            let runtime = self.inner.runtime.clone();
-            let sleep_rt = runtime.clone();
-            let handle = runtime.spawn(Box::pin(async move {
-                sleep_rt.sleep(window).await;
-
-                // If the actor is still registered after the window, commit the op
-                let still_exists = receptionist
-                    .inner
-                    .entries
-                    .lock()
-                    .unwrap()
-                    .contains_key(&label_owned);
-
-                if still_exists {
-                    receptionist
-                        .inner
-                        .oplog
-                        .lock()
-                        .unwrap()
-                        .append(OpType::Register {
-                            label: label_owned.clone(),
-                            actor_type_name,
-                            key_ids,
-                            origin_addr,
-                            visibility,
-                        });
-                }
-
-                // Remove from pending
-                receptionist
-                    .inner
-                    .blip_pending
-                    .lock()
-                    .unwrap()
-                    .remove(&label_owned);
-            }));
-
-            self.inner
+            // If the actor is still registered after the window, commit the op.
+            // Both happen under the entries lock, so a `check_in` at the same
+            // moment either gets its group into this op or logs its own.
+            let entries = receptionist.inner.entries.lock().unwrap();
+            if let Some(entry) = entries.get(&label_owned) {
+                receptionist.announce(entry);
+            }
+            receptionist
+                .inner
                 .blip_pending
                 .lock()
                 .unwrap()
-                .insert(label_for_insert, handle);
-        } else {
-            // No blip window: commit immediately
-            self.inner.oplog.lock().unwrap().append(OpType::Register {
-                label: label.to_string(),
-                actor_type_name: actor_type_name.to_string(),
-                key_ids: key_ids.to_vec(),
-                origin_addr,
-                visibility,
-            });
+                .remove(&label_owned);
+        }));
+        blip_pending.insert(label.to_string(), handle);
+    }
+
+    /// Log that an actor is registered, and which groups it is in. Peers read
+    /// this from our oplog.
+    ///
+    /// Does nothing for a private actor, which exists only on this node, or for
+    /// another node's actor, which only that node may announce.
+    fn announce(&self, entry: &ActorEntry) {
+        if !matches!(entry.location, EntryLocation::Local { .. })
+            || entry.visibility == Visibility::Private
+        {
+            return;
         }
+        self.inner.oplog.lock().unwrap().append(OpType::Register {
+            label: entry.label.clone(),
+            actor_type_name: entry.actor_type_name.clone(),
+            key_ids: entry.keys.iter().map(|k| k.id.clone()).collect(),
+            origin_addr: self.inner.config.origin_addr.clone(),
+            visibility: entry.visibility,
+        });
     }
 
     /// Flush pending listing notifications (called by the flush timer task).
