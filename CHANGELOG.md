@@ -2,7 +2,9 @@
 
 Notes for v0.4.1 and earlier are on the [releases page](https://github.com/paxsonsa/murmer-rs/releases).
 
-## Unreleased
+## 0.5.3
+
+Both fixes are for actor groups in Rust. Python doesn't have groups yet, so that package is the same as 0.5.2 apart from the version number.
 
 ### Fixed
 
