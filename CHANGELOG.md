@@ -2,6 +2,12 @@
 
 Notes for v0.4.1 and earlier are on the [releases page](https://github.com/paxsonsa/murmer-rs/releases).
 
+## Unreleased
+
+### Fixed
+
+- Groups now work across a cluster. When you put an actor in a group with `check_in`, the other nodes never heard about it, so a `listing` or a `PoolRouter` only had actors from its own node. You can upgrade from 0.5.2 one node at a time. Nodes still on 0.5.2 won't see other nodes' groups or share their own.
+
 ## 0.5.2
 
 The new feature here is for Python. In the Rust crates, only the docs changed.
