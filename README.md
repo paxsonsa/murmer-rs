@@ -157,7 +157,7 @@ class Counter(murmer.Actor):
         return self.count
 ```
 
-Install it with `pip install murmer`. It's early, and Python and Rust actors can't call each other yet. The [Python](https://paxsonsa.github.io/murmer-rs/python.html) chapter in the book is the guide.
+Install it with `pip install murmer`. Python can call your Rust actors too. It's early, and Rust can't call Python actors yet. The [Python](https://paxsonsa.github.io/murmer-rs/python.html) chapter in the book is the guide.
 
 ## Documentation
 

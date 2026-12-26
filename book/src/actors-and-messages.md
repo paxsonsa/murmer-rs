@@ -146,7 +146,7 @@ The key design principle: `Endpoint<A>` hides whether the actor is local or remo
 </p>
 
 - **Local actors** use the envelope pattern — zero serialization cost, direct in-memory dispatch through a type-erased trait object.
-- **Remote actors** serialize messages with bincode, send them over QUIC streams, and deserialize responses on return.
+- **Remote actors** serialize messages with bincode (or MessagePack, when the caller is a Python program), send them over QUIC streams, and deserialize responses on return.
 
 The caller's code is identical in both cases:
 

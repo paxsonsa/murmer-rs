@@ -421,6 +421,54 @@ fn a_node_can_call_an_actor_whose_type_it_does_not_have() {
     assert!(caller.lookup_untyped("foreign").is_none());
 }
 
+/// Watches the actor it is told to and remembers whether it's gone.
+#[derive(Debug)]
+struct Watcher;
+
+impl Actor for Watcher {
+    type State = bool;
+
+    fn on_actor_terminated(&mut self, gone: &mut bool, _terminated: &ActorTerminated) {
+        *gone = true;
+    }
+}
+
+#[handlers]
+impl Watcher {
+    #[handler]
+    fn watch(&mut self, ctx: &ActorContext<Self>, _gone: &mut bool, label: String) {
+        ctx.watch(&label);
+    }
+
+    #[handler]
+    fn gone(&mut self, _ctx: &ActorContext<Self>, gone: &mut bool) -> bool {
+        *gone
+    }
+}
+
+#[test]
+fn an_actor_of_an_unknown_type_can_be_watched() {
+    let mut cluster = cluster();
+    let caller = cluster.system("caller").receptionist();
+    assert!(caller.has_entry("foreign"));
+    let watcher = caller.start("watcher", Watcher, false);
+
+    let (watch, gone) = (watcher.clone(), watcher.clone());
+    let watching = cluster.block_on(async move {
+        watch.watch("foreign".into()).await?;
+        gone.gone().await
+    });
+    assert!(!watching.unwrap());
+
+    cluster.system("host").receptionist().stop("foreign");
+    cluster.advance(ONE_SYNC);
+    assert!(
+        cluster
+            .block_on(async move { watcher.gone().await })
+            .unwrap()
+    );
+}
+
 #[test]
 fn a_private_actor_stays_hidden() {
     let mut cluster = cluster();

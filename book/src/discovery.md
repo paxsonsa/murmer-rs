@@ -34,6 +34,18 @@ let endpoint = system.lookup::<AuthActor>("service/auth");
 
 If the label doesn't exist or the type doesn't match, `None` is returned. For remote actors, the receptionist returns an endpoint that transparently handles connection management when accessed.
 
+### Calling an actor without its type
+
+A node can see actors whose type it doesn't have, because another program in the cluster defines them. `lookup` can't return those, but `lookup_untyped` can. You call their handlers by name, and you encode the arguments and the reply as [MessagePack](https://msgpack.org) yourself:
+
+```rust,ignore
+let inventory = system.lookup_untyped("inventory").unwrap();
+let reply = inventory.call("add", rmp_serde::to_vec(&("mug", 3))?).await?;
+let count: u32 = rmp_serde::from_slice(&reply)?;
+```
+
+This is how [Python calls Rust actors](./python.md#calling-a-rust-actor). In Rust, use `lookup` when you can. The compiler checks those calls, and they're smaller on the wire.
+
 ### State observation
 
 When an actor is registered, the receptionist becomes an observer of its state. If the actor stops or crashes, the receptionist is notified and removes the actor from its registry. This ensures the receptionist always has an up-to-date view of the actors in the system.

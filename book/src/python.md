@@ -2,9 +2,8 @@
 
 You can write murmer actors in Python. Each actor is a plain Python class. The networking, membership and registry underneath are the same Rust code the rest of this book describes.
 
-> **Python and Rust actors can't call each other yet.** You can only call a Python
-> actor from Python. Read [what doesn't work yet](#what-doesnt-work-yet) before you
-> build on this.
+> **Rust actors can't call Python ones yet.** Python can [call both](#calling-a-rust-actor).
+> Read [what doesn't work yet](#what-doesnt-work-yet) before you build on this.
 
 ## Install it
 
@@ -145,6 +144,73 @@ Do this. Put what the other actor needs in the message, so it doesn't have to ca
 
 `examples/waiting.py` runs all four.
 
+## Calling a Rust actor
+
+You call a Rust actor the same way you call a Python one. This one keeps count of what's in stock:
+
+```rust,ignore
+{{#include ../../murmer-py/examples/inventory.rs:actor}}
+```
+
+It's a normal murmer actor. You don't have to change anything on the Rust side to call it from Python. Join its cluster and look it up by label:
+
+```python
+{{#include ../../murmer-py/examples/call_rust.py:call}}
+```
+
+That prints:
+
+```text
+mugs: 3
+mugs: 2
+couldn't take 5: only 2 left
+```
+
+To run it yourself, clone the repo and use two terminals:
+
+```sh
+cd murmer-py
+cargo run --example inventory
+
+# In the other terminal, with the address the first one printed:
+uv run python examples/call_rust.py <seed address>
+```
+
+The node with the Rust actor needs a murmer version newer than 0.5.3. On an older one, every call raises `UnknownHandler`.
+
+### Arguments
+
+Pass the arguments all by position or all by name. You can't mix them like you can with a Python actor, because Python doesn't know the order of the Rust parameters. If you pass them by name, you can leave out the ones that are an `Option`.
+
+Some Rust handlers take a single message struct, in a parameter called `msg`. Pass that struct's fields as the arguments.
+
+If the arguments don't fit, the handler doesn't run and you get a `HandlerError` with the reason, like `take(): invalid type: string "two", expected u32`. Its `type_name` is `"TypeError"`, which is also what a Python actor gives you.
+
+### When a Rust handler fails
+
+When a Rust handler returns an `Err`, the call raises a `HandlerError`. Its `type_name` is `"Err"`, and `error` is the value that was in the `Err`. When it returns `Ok`, you get the value that was in it.
+
+A panic is different. It stops the actor, so you get a `MurmerError`. Later calls fail too, unless the Rust side [restarts it](./supervision.md).
+
+### How values convert
+
+| Rust | Python |
+|---|---|
+| Integers up to 64 bits | `int` |
+| `f32`, `f64` | `float` |
+| `bool` | `bool` |
+| `String`, `char` | `str` |
+| `None`, `()` | `None` |
+| `Vec<u8>` | `bytes` |
+| Other vectors, tuples, sets | `list` |
+| Structs and maps | `dict` |
+| Enums | The variant's name, like `"Dot"`. If it holds data, a `dict` like `{"Circle": {"radius": 2.0}}`. |
+| IP addresses, UUIDs and other types that serde writes as text | `str` |
+
+It works the same in the other direction. You can also send a tuple where Rust wants a list. Anything else, like a dataclass, raises a `TypeError` before the call is sent.
+
+Watch out for empty byte vectors. serde can't tell an empty `Vec<u8>` from any other empty vector, so you get `[]` and not `b""`.
+
 ## CPU-heavy work
 
 Most programs can skip this section. Start your actors with `system.start` and you're done.
@@ -206,7 +272,7 @@ You decide which worker gets which job. Rust has a [router](./discovery.md#routi
 
 | Exception | What happened |
 |---|---|
-| `murmer.HandlerError` | The handler raised, or the constructor did in `start_process`. `type_name`, `message` and `traceback` describe the original exception as text. |
+| `murmer.HandlerError` | The handler raised, or the constructor did in `start_process`. `type_name`, `message` and `traceback` describe the original exception as text. For a Rust actor, it [returned an `Err`](#when-a-rust-handler-fails). |
 | `murmer.UnknownHandler` | The actor has no handler with that name. |
 | `murmer.ActorUnavailable` | The actor has stopped, its own process died, or its node is gone. |
 | `murmer.MurmerError` | The base class for the others. You get it directly if the connection breaks or a remote actor stops while you're calling it. |
@@ -238,11 +304,13 @@ By default murmer encodes arguments and return values as JSON. They have to be J
 system = murmer.System.local(codec=murmer.PickleCodec())
 ```
 
-Unpickling runs code the sender picked, so only use it if you trust every node in the cluster. All the nodes have to use the same codec.
+Unpickling runs code the sender picked, so only use it if you trust every node in the cluster. All the Python nodes have to use the same codec.
 
 You can write your own. A codec is any object with `dumps(obj) -> bytes` and `loads(data) -> obj`.
 
 murmer encodes local calls too. It's slower, but a handler gets the same values whether its caller is in the same process or on another machine.
+
+Calls to Rust actors don't use the codec. [How values convert](#how-values-convert) has the rules for those.
 
 ## Keeping an actor on one node
 
@@ -266,8 +334,8 @@ It takes the same filters as `tracing`, so `"warn,murmer::cluster=debug"` works 
 
 ## What doesn't work yet
 
-- Python actors can't call Rust actors, and Rust actors can't call Python ones. They encode messages differently.
+- Rust actors can't call Python ones.
 - There's no edge client. A Python program has to join the cluster as a full node.
 - There are no restart policies. If a Python actor stops, it stays stopped.
 - `watch`, reception keys, listings and routers aren't available from Python.
-- `lookup` doesn't check types. It returns whatever Python actor has that label.
+- `lookup` doesn't check types. It returns whatever actor has that label.

@@ -58,6 +58,8 @@ async def test_values_survive_both_directions(seed):
         subject = await system.wait_for("subject")
         assert await subject.echo(VALUES) == VALUES
         assert await subject.by_point() == {(1, -2): "127.0.0.1"}
+        # serde can't tell that this was a `Vec<u8>`.
+        assert (await subject.echo({**VALUES, "bytes": b""}))["bytes"] == []
 
 
 async def test_arguments(seed):

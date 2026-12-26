@@ -2,7 +2,7 @@
 
 Python bindings for murmer. You write actors as plain Python classes and run them on a murmer cluster. The networking, membership and registry are the same Rust code the `murmer` crate uses.
 
-This is a first cut. Python actors can only talk to other Python actors, not Rust ones. The book lists [what doesn't work yet](https://paxsonsa.github.io/murmer-rs/python.html#what-doesnt-work-yet).
+It's early. Python can call Rust actors, but Rust can't call Python ones yet. The book lists [what doesn't work yet](https://paxsonsa.github.io/murmer-rs/python.html#what-doesnt-work-yet).
 
 ## Install it
 
@@ -55,6 +55,8 @@ uv sync
 uv run pytest
 ```
 
+The tests also build and start two Rust programs, `examples/inventory.rs` and `tests/rust_node.rs`, so the first run takes a while.
+
 `uv run` rebuilds the extension first if any of the Rust code changed, including the `murmer` crate itself.
 
 `uv build` puts a source package and a wheel in `dist/`. The wheel works on Python 3.10 and newer, on the same kind of machine you built it on. CI builds wheels for Linux, macOS and Windows when a pull request touches `murmer-py`, and you can download them from the "Python wheels" run.
@@ -63,6 +65,8 @@ uv run pytest
 
 ## How it works
 
-murmer identifies actors by their Rust type. One Rust actor type, `PyActor`, hosts every Python actor. It has a single message that carries a handler name and a payload of bytes. That message goes through murmer's normal `#[handlers]` macro, so Python actors use the same mailbox, supervisor, QUIC streams and registry replication as Rust actors. I didn't have to change anything in the `murmer` crate.
+murmer identifies actors by their Rust type. One Rust actor type, `PyActor`, hosts every Python actor. It has a single message that carries a handler name and a payload of bytes. That message goes through murmer's normal `#[handlers]` macro, so Python actors use the same mailbox, supervisor, QUIC streams and registry replication as Rust actors.
 
-I kept the Rust half small. It is `src/lib.rs`. The decorator, codecs, endpoint proxy and error types are plain Python in `python/murmer/__init__.py`. `start_process` is in `_process.py` next to it. It registers the actor in your process and passes the calls to the other one over a pipe, so the Rust side can't tell the difference.
+Any other type is a Rust actor. The extension doesn't have those types, so it calls their handlers by name and sends the arguments as MessagePack. `#[handlers]` generates the code that answers. The `untyped` module in the `murmer` crate explains the format.
+
+I kept the Rust half small. It is `src/lib.rs`, plus `src/msgpack.rs` for converting values. The decorator, codecs, endpoint proxy and error types are plain Python in `python/murmer/__init__.py`. `start_process` is in `_process.py` next to it. It registers the actor in your process and passes the calls to the other one over a pipe, so the Rust side can't tell the difference.

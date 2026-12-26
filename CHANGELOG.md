@@ -2,6 +2,17 @@
 
 Notes for v0.4.1 and earlier are on the [releases page](https://github.com/paxsonsa/murmer-rs/releases).
 
+## Unreleased
+
+### Added
+
+- Python can call Rust actors. `system.lookup("inventory")` finds them like any other actor, and `await inventory.take("mug", 1)` calls the Rust handler named `take`. You don't have to change the Rust actor, but its node needs this version. Rust still can't call Python actors. See [Calling a Rust actor](https://paxsonsa.github.io/murmer-rs/python.html#calling-a-rust-actor) in the book. ([#92](https://github.com/paxsonsa/murmer-rs/pull/92))
+- `lookup_untyped` finds an actor whose type your program doesn't have, so you can call its handlers by name. ([#92](https://github.com/paxsonsa/murmer-rs/pull/92))
+
+### Changed
+
+- Nodes used to ignore other nodes' actors if they didn't have the type. Now `has_entry` is true for those and you can `watch` them. `lookup` still only returns the type you ask for. ([#92](https://github.com/paxsonsa/murmer-rs/pull/92))
+
 ## 0.5.3
 
 Both fixes are for actor groups in Rust. Python doesn't have groups yet, so that package is the same as 0.5.2 apart from the version number.
