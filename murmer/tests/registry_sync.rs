@@ -14,7 +14,11 @@ use std::time::Duration;
 use murmer::actor::ActorContext;
 use murmer::cluster::net::Net;
 use murmer::prelude::*;
-use murmer::{ActorFactory, BackoffConfig, RestartConfig, RestartPolicy, SimCluster};
+use murmer::receptionist::ReceptionistConfig;
+use murmer::{
+    ActorFactory, BackoffConfig, Listing, ListingEvent, OpType, PoolRouter, ReceptionKey,
+    Receptionist, RestartConfig, RestartPolicy, RoutingStrategy, SimCluster, WatchedListing,
+};
 use serde::{Deserialize, Serialize};
 
 /// Longer than the 5s periodic registry sync, so every connected node has pulled
@@ -110,6 +114,54 @@ fn ask(cluster: &mut SimCluster, node: &str, label: &str) -> String {
     cluster
         .block_on(async move { endpoint.send(Where).await })
         .unwrap_or_else(|e| panic!("{node} could not call {label}: {e}"))
+}
+
+fn group() -> ReceptionKey<Service> {
+    ReceptionKey::new("services")
+}
+
+fn join(cluster: &SimCluster, node: &str, label: &str, group: ReceptionKey<Service>) {
+    let receptionist = cluster.system(node).receptionist();
+    receptionist.check_in(label, group);
+}
+
+fn members(cluster: &SimCluster, node: &str) -> Listing<Service> {
+    cluster.system(node).receptionist().listing(group())
+}
+
+/// Call every actor the listing has yielded since the last time, and return the
+/// nodes that answered.
+fn ask_new_members(cluster: &mut SimCluster, listing: &mut Listing<Service>) -> Vec<String> {
+    let new: Vec<_> = std::iter::from_fn(|| listing.try_next()).collect();
+    new.into_iter()
+        .map(|ep| {
+            cluster
+                .block_on(async move { ep.send(Where).await })
+                .unwrap()
+        })
+        .collect()
+}
+
+/// The events since the last time, as `+label` and `-label`.
+fn changes(watched: &mut WatchedListing<Service>) -> Vec<String> {
+    std::iter::from_fn(|| watched.try_next())
+        .map(|event| match event {
+            ListingEvent::Added { label, .. } => format!("+{label}"),
+            ListingEvent::Removed { label } => format!("-{label}"),
+        })
+        .collect()
+}
+
+/// The groups in each Register op, in log order.
+fn announced_groups(receptionist: &Receptionist) -> Vec<Vec<String>> {
+    receptionist
+        .oplog_snapshot()
+        .into_iter()
+        .filter_map(|op| match op.op_type {
+            OpType::Register { key_ids, .. } => Some(key_ids),
+            OpType::Remove { .. } => None,
+        })
+        .collect()
 }
 
 /// Make `node` notice that its connection to `peer` is gone.
@@ -310,4 +362,162 @@ fn a_restarted_actor_is_announced_again() {
 
     assert_eq!(ask(&mut cluster, "node-a", "svc/a"), "node-a");
     assert_eq!(ask(&mut cluster, "node-b", "svc/a"), "node-a");
+}
+
+// ---------------------------------------------------------------------------
+// Groups
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_group_includes_actors_on_other_nodes() {
+    let mut cluster = trio(1);
+    let mut early = members(&cluster, "node-c");
+
+    // svc/a joins before node-c has heard of it, and svc/b long after.
+    start(&cluster, "node-a", "svc/a");
+    join(&cluster, "node-a", "svc/a", group());
+    start(&cluster, "node-b", "svc/b");
+    cluster.advance(ONE_SYNC);
+    assert_eq!(ask_new_members(&mut cluster, &mut early), ["node-a"]);
+
+    join(&cluster, "node-b", "svc/b", group());
+    cluster.advance(ONE_SYNC);
+    assert_eq!(ask_new_members(&mut cluster, &mut early), ["node-b"]);
+
+    let mut late = members(&cluster, "node-c");
+    assert_eq!(
+        ask_new_members(&mut cluster, &mut late),
+        ["node-a", "node-b"]
+    );
+}
+
+#[test]
+fn a_pool_sends_work_to_other_nodes() {
+    let mut cluster = trio(1);
+    let pool = PoolRouter::new(
+        cluster.system("node-c").receptionist(),
+        group(),
+        RoutingStrategy::RoundRobin,
+    );
+    for (node, label) in [("node-a", "svc/a"), ("node-b", "svc/b")] {
+        start(&cluster, node, label);
+        join(&cluster, node, label, group());
+    }
+    cluster.advance(ONE_SYNC);
+
+    let mut answered = cluster.block_on(async move {
+        [
+            pool.send(Where).await.unwrap(),
+            pool.send(Where).await.unwrap(),
+        ]
+    });
+    answered.sort();
+    assert_eq!(answered, ["node-a", "node-b"]);
+}
+
+#[test]
+fn a_group_loses_actors_that_stop_or_whose_node_is_gone() {
+    let mut cluster = trio(1);
+    let mut watched = cluster
+        .system("node-b")
+        .receptionist()
+        .watched_listing(group());
+    for label in ["svc/1", "svc/2"] {
+        start(&cluster, "node-a", label);
+        join(&cluster, "node-a", label, group());
+    }
+    cluster.advance(ONE_SYNC);
+    assert_eq!(changes(&mut watched), ["+svc/1", "+svc/2"]);
+
+    cluster.system("node-a").receptionist().stop("svc/1");
+    cluster.advance(ONE_SYNC);
+    assert_eq!(changes(&mut watched), ["-svc/1"]);
+
+    // The rest leave with the node and come back with it.
+    assert!(cluster.partition("node-a", "node-b"));
+    drop_connection(&mut cluster, "node-a", "node-b");
+    drop_connection(&mut cluster, "node-b", "node-a");
+    cluster.pump();
+    assert_eq!(changes(&mut watched), ["-svc/2"]);
+    cluster.advance(ONE_SYNC * 2);
+    assert_eq!(changes(&mut watched), ["+svc/2"]);
+}
+
+#[test]
+fn joining_a_second_group_does_not_repeat_the_first() {
+    let mut cluster = trio(1);
+    let other = || ReceptionKey::<Service>::new("other");
+    let (mut first, mut second) = {
+        let b = cluster.system("node-b").receptionist();
+        (b.watched_listing(group()), b.watched_listing(other()))
+    };
+    start(&cluster, "node-a", "svc/a");
+    join(&cluster, "node-a", "svc/a", group());
+    cluster.advance(ONE_SYNC);
+    assert_eq!(changes(&mut first), ["+svc/a"]);
+
+    join(&cluster, "node-a", "svc/a", other());
+    cluster.advance(ONE_SYNC);
+    assert_eq!(changes(&mut first), [""; 0]);
+    assert_eq!(changes(&mut second), ["+svc/a"]);
+
+    // Joining a group twice is the same as joining it once.
+    let logged = cluster
+        .system("node-a")
+        .receptionist()
+        .oplog_snapshot()
+        .len();
+    join(&cluster, "node-a", "svc/a", group());
+    let a = cluster.system("node-a").receptionist();
+    assert_eq!(a.oplog_snapshot().len(), logged);
+}
+
+#[test]
+fn only_the_host_announces_a_group() {
+    // node-b can put node-a's actor in a group of its own. That stays on node-b,
+    // and a private actor's groups stay on the node that hosts it.
+    let mut cluster = trio(1);
+    start(&cluster, "node-a", "svc/a");
+    cluster.advance(ONE_SYNC);
+    join(&cluster, "node-b", "svc/a", group());
+    let c = cluster.system("node-c").receptionist();
+    let _ = c.start_private("svc/private", Service, service("node-c"));
+    c.check_in("svc/private", group());
+    cluster.advance(ONE_SYNC);
+
+    let mut on_a = members(&cluster, "node-a");
+    let mut on_b = members(&cluster, "node-b");
+    let mut on_c = members(&cluster, "node-c");
+    assert_eq!(ask_new_members(&mut cluster, &mut on_a), [""; 0]);
+    assert_eq!(ask_new_members(&mut cluster, &mut on_b), ["node-a"]);
+    assert_eq!(ask_new_members(&mut cluster, &mut on_c), ["node-c"]);
+    for node in ["node-b", "node-c"] {
+        let ops = cluster.system(node).receptionist().oplog_snapshot();
+        assert!(ops.is_empty(), "{node} announced {ops:?}");
+    }
+}
+
+#[test]
+fn a_blip_window_does_not_lose_groups() {
+    let mut cluster = SimCluster::builder(1).node("node-a").build();
+    let config = ReceptionistConfig {
+        blip_window: Some(Duration::from_millis(100)),
+        ..Default::default()
+    };
+    let runtime = cluster.system("node-a").receptionist().runtime().clone();
+    let receptionist = Receptionist::with_config_and_runtime(config, runtime);
+
+    // Joining a group doesn't cut the window short.
+    let _ = receptionist.start("svc/a", Service, service("node-a"));
+    receptionist.check_in("svc/a", group());
+    assert!(receptionist.oplog_snapshot().is_empty());
+
+    cluster.advance(Duration::from_millis(150));
+    assert_eq!(announced_groups(&receptionist), [["services"]]);
+
+    receptionist.check_in("svc/a", ReceptionKey::<Service>::new("other"));
+    assert_eq!(
+        announced_groups(&receptionist),
+        [vec!["services"], vec!["services", "other"]]
+    );
 }
