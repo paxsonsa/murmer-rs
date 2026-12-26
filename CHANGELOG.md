@@ -7,6 +7,7 @@ Notes for v0.4.1 and earlier are on the [releases page](https://github.com/paxso
 ### Fixed
 
 - Groups now work across a cluster. When you put an actor in a group with `check_in`, the other nodes never heard about it, so a `listing` or a `PoolRouter` only had actors from its own node. You can upgrade from 0.5.2 one node at a time. Nodes still on 0.5.2 won't see other nodes' groups or share their own. ([#89](https://github.com/paxsonsa/murmer-rs/pull/89))
+- An actor that restarts goes back into its groups. It used to drop out for good, so a `PoolRouter` lost a worker every time one crashed.
 
 ## 0.5.2
 

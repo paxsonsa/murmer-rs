@@ -315,6 +315,7 @@ mod tests {
             receptionist: receptionist.clone(),
             label: "flood/test".to_string(),
             reason: exit_reason.clone(),
+            groups: Arc::default(),
         };
         let ctx = ActorContext {
             label: "flood/test".to_string(),

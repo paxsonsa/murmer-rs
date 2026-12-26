@@ -101,6 +101,28 @@ fn start(cluster: &SimCluster, node: &str, label: &str) {
         .start_actor(label, Service, service(node));
 }
 
+/// Start an actor on node-a that comes back 100ms after it crashes.
+fn start_restartable(cluster: &SimCluster, label: &str, max_restarts: u32) {
+    let config = RestartConfig {
+        policy: RestartPolicy::Permanent,
+        max_restarts,
+        backoff: BackoffConfig {
+            initial: Duration::from_millis(100),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let receptionist = cluster.system("node-a").receptionist();
+    let _ = receptionist.start_with_config(label, ServiceFactory, config);
+}
+
+/// Crash an actor on node-a.
+fn crash(cluster: &mut SimCluster, label: &str) {
+    let receptionist = cluster.system("node-a").receptionist();
+    let endpoint = receptionist.lookup::<Service>(label).unwrap();
+    let _ = cluster.block_on(async move { endpoint.send(Crash).await });
+}
+
 fn sees(cluster: &SimCluster, node: &str, label: &str) -> bool {
     cluster.system(node).lookup::<Service>(label).is_some()
 }
@@ -341,23 +363,11 @@ fn a_private_actor_stopping_leaves_other_nodes_alone() {
 #[test]
 fn a_restarted_actor_is_announced_again() {
     let mut cluster = trio(1);
-    let config = RestartConfig {
-        policy: RestartPolicy::Permanent,
-        backoff: BackoffConfig {
-            initial: Duration::from_millis(100),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let local =
-        cluster
-            .system("node-a")
-            .receptionist()
-            .start_with_config("svc/a", ServiceFactory, config);
+    start_restartable(&cluster, "svc/a", 5);
     cluster.advance(ONE_SYNC);
     assert_eq!(ask(&mut cluster, "node-b", "svc/a"), "node-a");
 
-    let _ = cluster.block_on(async move { local.send(Crash).await });
+    crash(&mut cluster, "svc/a");
     cluster.advance(ONE_SYNC * 2);
 
     assert_eq!(ask(&mut cluster, "node-a", "svc/a"), "node-a");
@@ -520,4 +530,46 @@ fn a_blip_window_does_not_lose_groups() {
         announced_groups(&receptionist),
         [vec!["services"], vec!["services", "other"]]
     );
+}
+
+#[test]
+fn a_restarted_actor_returns_to_its_groups() {
+    let mut cluster = trio(1);
+    let other = || ReceptionKey::<Service>::new("other");
+    let watch = |node, key| {
+        cluster
+            .system(node)
+            .receptionist()
+            .watched_listing::<Service>(key)
+    };
+    let mut on_a = watch("node-a", group());
+    let mut on_b = watch("node-b", group());
+    let mut other_on_b = watch("node-b", other());
+
+    start_restartable(&cluster, "svc/a", 2);
+    join(&cluster, "node-a", "svc/a", group());
+    cluster.advance(ONE_SYNC);
+    assert_eq!(changes(&mut on_a), ["+svc/a"]);
+    assert_eq!(changes(&mut on_b), ["+svc/a"]);
+
+    crash(&mut cluster, "svc/a");
+    cluster.advance(ONE_SYNC);
+    assert_eq!(changes(&mut on_a), ["-svc/a", "+svc/a"]);
+    assert_eq!(changes(&mut on_b), ["-svc/a", "+svc/a"]);
+
+    // It keeps them through a second restart, with one it joined in between.
+    join(&cluster, "node-a", "svc/a", other());
+    crash(&mut cluster, "svc/a");
+    cluster.advance(ONE_SYNC);
+    assert_eq!(changes(&mut on_a), ["-svc/a", "+svc/a"]);
+    assert_eq!(changes(&mut on_b), ["-svc/a", "+svc/a"]);
+    assert_eq!(changes(&mut other_on_b), ["+svc/a"]);
+    let mut late = members(&cluster, "node-b");
+    assert_eq!(ask_new_members(&mut cluster, &mut late), ["node-a"]);
+
+    // That was its last restart, so now it leaves for good.
+    crash(&mut cluster, "svc/a");
+    cluster.advance(ONE_SYNC);
+    assert_eq!(changes(&mut on_a), ["-svc/a"]);
+    assert_eq!(changes(&mut on_b), ["-svc/a"]);
 }
