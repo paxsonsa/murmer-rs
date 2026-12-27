@@ -1,7 +1,8 @@
-//! Calling handlers by name, the way a Python program calls a Rust actor.
+//! Calling handlers by name, which is how Rust and Python call each other.
 //!
 //! The caller has no message types. It sends MessagePack and gets MessagePack
-//! back, from another node or from its own.
+//! back, from another node or from its own. In Rust, a `#[murmer::remote]` trait
+//! does the encoding.
 #![cfg(feature = "sim")]
 
 use std::collections::BTreeMap;
@@ -9,7 +10,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 use murmer::prelude::*;
-use murmer::{CallError, SimCluster};
+use murmer::{CallError, SimCluster, UntypedEndpoint};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -161,6 +162,7 @@ impl RemoteDispatch for Foreign {
     ) -> Result<Vec<u8>, DispatchError> {
         match message_type {
             "@echo" => Ok([&[0], payload].concat()),
+            "@raise" => Ok([&[2], &pack("ValueError: no")[..]].concat()),
             "@garbled" => Ok(vec![7]),
             "@empty" => Ok(Vec::new()),
             other => Err(DispatchError::UnknownMessageType(other.into())),
@@ -478,4 +480,150 @@ fn a_private_actor_stays_hidden() {
     let caller = cluster.system("caller").receptionist();
     assert!(caller.lookup_untyped("safe").is_none());
     assert!(caller.lookup_untyped("shop").is_some());
+}
+
+// ---------------------------------------------------------------------------
+// Calling through a trait
+// ---------------------------------------------------------------------------
+
+/// The shop, as a program that doesn't have its type would describe it.
+#[murmer::remote]
+trait RemoteShop {
+    /// The order doesn't matter, because arguments go by name.
+    fn sell(count: u32, sku: &str) -> Result<u32, ShopError>;
+    fn r#return(count: u32) -> u32;
+    fn sold() -> u32;
+    fn search(text: String, limit: Option<u32>) -> String;
+    fn relabel(item: &Item) -> Item;
+    fn photo(raw: Vec<u8>) -> Vec<u8>;
+    fn address() -> IpAddr;
+    fn tally() -> BTreeMap<String, u32>;
+    fn pack(r#box: &str) -> String;
+    fn close();
+    fn burn();
+}
+
+/// Everything about this one is wrong. It has some of the same handlers, which must
+/// not get in the way of `RemoteShop`.
+#[murmer::remote]
+trait WrongShop {
+    fn restock();
+    fn sell(sku: &str, amount: u32) -> Sale;
+    fn sold() -> String;
+    /// Has an `Err` that the trait doesn't mention.
+    #[cfg(feature = "sim")]
+    fn tally() -> u32;
+    #[cfg(any())]
+    fn hidden(missing: Type) -> u32;
+}
+
+#[murmer::remote]
+trait RemoteForeign {
+    fn echo(text: &str, numbers: (u8, f32)) -> BTreeMap<String, rmpv::Value>;
+    fn raise() -> Result<u32, String>;
+}
+
+fn find<E: From<UntypedEndpoint>>(cluster: &SimCluster, node: &str, label: &str) -> E {
+    let receptionist = cluster.system(node).receptionist();
+    receptionist.lookup_as(label).unwrap()
+}
+
+#[test]
+fn a_trait_describes_the_handlers() {
+    let mut cluster = cluster();
+    for node in ["caller", "host"] {
+        let shop: RemoteShop = find(&cluster, node, "shop");
+        cluster.block_on(async move {
+            let before = shop.sold().await.unwrap();
+            assert_eq!(shop.sell(3, "mug").await.unwrap(), Ok(before + 3));
+            assert_eq!(shop.r#return(1).await.unwrap(), before + 2);
+            let sold_out = ShopError::SoldOut { sku: "lamp".into() };
+            assert_eq!(shop.sell(1, "lamp").await.unwrap(), Err(sold_out));
+
+            let found = shop.search("mug".into(), None).await.unwrap();
+            assert_eq!(found, "mug None");
+            let item = Item {
+                sku: "mug".into(),
+                price: Some(4.5),
+            };
+            let relabeled = shop.relabel(&item).await.unwrap();
+            assert_eq!((&*relabeled.sku, relabeled.price), ("MUG", item.price));
+            assert_eq!(shop.photo(vec![1, 2, 3]).await.unwrap(), [3, 2, 1]);
+            assert_eq!(shop.photo(vec![]).await.unwrap(), []);
+            assert_eq!(shop.address().await.unwrap(), Ipv4Addr::LOCALHOST);
+            assert_eq!(shop.tally().await.unwrap()["Err"], 1);
+            assert_eq!(shop.pack("small").await.unwrap(), "small");
+            shop.close().await.unwrap();
+        });
+    }
+}
+
+#[test]
+fn a_trait_that_does_not_match_the_actor() {
+    let mut cluster = cluster();
+    let shop: WrongShop = find(&cluster, "caller", "shop");
+    cluster.block_on(async move {
+        let error = shop.restock().await.unwrap_err().to_string();
+        assert!(
+            error.contains("no handler named \"restock\", or"),
+            "{error}"
+        );
+        let error = shop.sell("mug", 1).await.unwrap_err();
+        assert!(matches!(error, SendError::RemoteError(_)));
+        assert!(error.to_string().contains("unknown field `amount`"));
+        let error = shop.sold().await.unwrap_err();
+        assert!(matches!(error, SendError::DeserializationFailed(_)));
+        assert!(error.to_string().contains("integer `0`, expected a string"));
+        assert!(shop.tally().await.is_err());
+    });
+}
+
+#[test]
+fn an_exception_is_an_error() {
+    let mut cluster = cluster();
+    let foreign: RemoteForeign = find(&cluster, "caller", "foreign");
+    cluster.block_on(async move {
+        let sent = foreign.echo("hi", (1, 0.5)).await.unwrap();
+        assert_eq!(sent["text"], "hi".into());
+        assert_eq!(sent["numbers"].to_string(), "[1, 0.5]");
+
+        // The trait's `Result` is for an `Err` that a handler returned. This isn't.
+        let error = foreign.raise().await.unwrap_err();
+        assert!(matches!(&error, SendError::RemoteError(e) if e == "ValueError: no"));
+    });
+    let raised = raw(&mut cluster, "caller", "foreign", "raise", pack(NONE));
+    assert!(matches!(raised, Err(CallError::Raised(e)) if e == "ValueError: no"));
+}
+
+#[test]
+fn losing_the_actor_looks_the_same_as_with_any_other_endpoint() {
+    let mut cluster = cluster();
+    let shop: RemoteShop = find(&cluster, "host", "shop");
+    let burn = shop.clone();
+    let burned = cluster.block_on(async move { burn.burn().await });
+    assert!(burned.unwrap_err().to_string().contains("fire"));
+    cluster.pump();
+    let late = cluster.block_on(async move { shop.sold().await });
+    assert!(matches!(late, Err(SendError::MailboxClosed)));
+}
+
+#[test]
+fn an_argument_that_cannot_be_sent() {
+    #[murmer::remote]
+    trait Huge {
+        fn sell(sku: u128, count: Unsendable) -> u32;
+    }
+    struct Unsendable;
+    impl Serialize for Unsendable {
+        fn serialize<S: serde::Serializer>(&self, _out: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("no way"))
+        }
+    }
+    let mut cluster = cluster();
+    let shop: Huge = find(&cluster, "caller", "shop");
+    let error = cluster.block_on(async move { shop.sell(1, Unsendable).await });
+    let Err(SendError::SerializationFailed(error)) = error else {
+        panic!("expected SerializationFailed, got {error:?}");
+    };
+    assert_eq!(error, "`count`: no way");
 }

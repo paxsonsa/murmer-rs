@@ -71,6 +71,13 @@
 //! ```
 //!
 //! Generates `AsyncHandler<Fetch>` instead of `Handler<Fetch>`.
+//!
+//! # `#[murmer::remote]`
+//!
+//! Describes an actor that this program doesn't have the type of, like one written
+//! in Python. See [`macro@remote`].
+
+mod remote;
 
 use proc_macro::TokenStream;
 use quote::{format_ident, quote};
@@ -232,6 +239,44 @@ fn extract_return_type(method: &syn::ImplItemFn) -> Box<syn::Type> {
         ReturnType::Default => Box::new(syn::parse_quote! { () }),
         ReturnType::Type(_, ty) => ty.clone(),
     }
+}
+
+/// Describe the handlers of an actor whose type this program doesn't have, like one
+/// written in Python, so you can call them.
+///
+/// Write a trait with a function for each handler you want to call, without `self`:
+///
+/// ```ignore
+/// #[murmer::remote]
+/// trait Embedder {
+///     fn embed(text: String) -> Vec<f32>;
+/// }
+/// ```
+///
+/// This turns it into a type with that name. Get one from `lookup_as`. Calls are
+/// async and return a `Result` with a `SendError`, like the ones to any other actor:
+///
+/// ```ignore
+/// let embedder = system.lookup_as::<Embedder>("embedder").unwrap();
+/// let vector: Vec<f32> = embedder.embed("hello".into()).await?;
+/// ```
+///
+/// `lookup_as` can't check that the actor really has these handlers. If the names or
+/// the types are different, the call returns an error.
+///
+/// It works for a Rust actor too, so your tests can start one in place of the real
+/// thing. If its handler returns a `Result`, use that type in the trait and you get
+/// the handler's `Err` back.
+///
+/// The arguments go by name, so their order doesn't matter, but their names have to
+/// be the same as in the handler. They can be anything that implements `Serialize`,
+/// including references like `&str`.
+#[proc_macro_attribute]
+pub fn remote(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let item = parse_macro_input!(item as syn::ItemTrait);
+    remote::expand(attr.into(), item)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
 }
 
 #[proc_macro_attribute]

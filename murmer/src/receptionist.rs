@@ -1349,6 +1349,27 @@ impl Receptionist {
         ))
     }
 
+    /// Look up an actor by label and treat it as the one that a
+    /// [`#[murmer::remote]`](crate::remote) trait describes.
+    ///
+    /// Unlike [`lookup`](Self::lookup), this can't check the actor's type. If it
+    /// isn't the one you meant, the calls return errors.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,ignore
+    /// #[murmer::remote]
+    /// trait Embedder {
+    ///     fn embed(text: String) -> Vec<f32>;
+    /// }
+    ///
+    /// let embedder = receptionist.lookup_as::<Embedder>("embedder").unwrap();
+    /// let vector = embedder.embed("hello".into()).await?;
+    /// ```
+    pub fn lookup_as<E: From<UntypedEndpoint>>(&self, label: &str) -> Option<E> {
+        self.lookup_untyped(label).map(E::from)
+    }
+
     /// Get the dispatch channel for a call from another machine. Returns `None`
     /// if there is no such local actor, or if its visibility rules `caller` out.
     pub(crate) fn dispatch_sender_for(

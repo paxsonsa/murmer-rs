@@ -170,7 +170,7 @@
 //! - [`receptionist`] — actor discovery and subscriptions
 //! - [`lifecycle`] — supervision, restart policies, and actor factories
 //! - [`router`] — round-robin and broadcast routing across actor pools
-//! - [`untyped`] — calling an actor by handler name, which is how Python calls Rust
+//! - [`untyped`] — calling an actor by handler name, which is how Rust and Python call each other
 
 // Allow proc-macro-generated code (e.g. `#[handlers]`) to reference `murmer::`
 // and `::murmer::` when used inside this crate — same pattern as serde.
@@ -250,7 +250,7 @@ pub static ACTOR_TYPE_ENTRIES: [TypeRegistryEntry];
 ///
 /// This lets users write `use murmer::handlers;` instead of depending on `murmer-macros` directly.
 #[cfg(feature = "macros")]
-pub use murmer_macros::{Message, handlers};
+pub use murmer_macros::{Message, handlers, remote};
 
 /// Convenience prelude — import everything you need for typical actor definitions.
 ///
