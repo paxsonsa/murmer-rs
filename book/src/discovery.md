@@ -88,6 +88,27 @@ A `Listing<A>` is an async stream that yields endpoints as actors register and d
 
 A group covers the whole cluster. Check an actor in on the node that runs it, and listings on every other node pick it up the next time they sync, which can take up to 5 seconds. When the actor stops or its node goes away, it leaves the group on every node. A private actor's groups stay on its own node.
 
+### Groups with different types
+
+A listing only has actors of one type. Use `group` if the members have different types, or if your program doesn't have their types because they're written in Python. Describe the handlers they have in common with a trait:
+
+```rust,ignore
+#[murmer::remote]
+trait Embedder {
+    fn embed(text: &str) -> Vec<f32>;
+}
+
+let embedders = system.group::<Embedder>("embedders");
+let embedder = embedders.pick().ok_or("no embedders yet")?;
+let vector = embedder.embed("hello").await?;
+```
+
+`pick` returns the next member. They take turns, and the first one is random. `members` returns all of them. Create the group once and keep it, because it stays up to date by itself.
+
+The group has every actor that checked in under that name. A Rust actor joins with `check_in` and a `ReceptionKey` for its own type. A Python actor joins with [`system.check_in`](./python.md#groups).
+
+If all the members have a type your program knows, use a `PoolRouter`. The compiler checks those calls.
+
 ## Lifecycle events
 
 Subscribe to all actor registrations and deregistrations across the system:

@@ -8,6 +8,9 @@ Notes for v0.4.1 and earlier are on the [releases page](https://github.com/paxso
 
 - Python can call Rust actors. `system.lookup("inventory")` finds them like any other actor, and `await inventory.take("mug", 1)` calls the Rust handler named `take`. You don't have to change the Rust actor, but its node needs this version. See [Calling a Rust actor](https://paxsonsa.github.io/murmer-rs/python.html#calling-a-rust-actor) in the book. ([#92](https://github.com/paxsonsa/murmer-rs/pull/92))
 - Rust can call Python actors. You describe the handlers with a `#[murmer::remote]` trait and find the actor with `lookup_as`. An exception comes back as a `SendError` with its message. The Python node needs this version too. See [Calling a Python actor from Rust](https://paxsonsa.github.io/murmer-rs/python.html#calling-a-python-actor-from-rust) in the book. ([#93](https://github.com/paxsonsa/murmer-rs/pull/93))
+- Python has groups. Put actors in one with `system.check_in("resizer/0", "resizers")`, and `system.group("resizers").pick()` gives you the next one to call. A group covers the whole cluster and can have Python and Rust actors in it. See [Groups](https://paxsonsa.github.io/murmer-rs/python.html#groups) in the book. ([#97](https://github.com/paxsonsa/murmer-rs/pull/97))
+- Python actors can watch other actors. After `self.ctx.watch("worker/1")`, murmer calls your `on_actor_terminated` method when that actor stops. ([#97](https://github.com/paxsonsa/murmer-rs/pull/97))
+- In Rust, `system.group` follows a group whose members have different types or are written in Python. ([#97](https://github.com/paxsonsa/murmer-rs/pull/97))
 - `lookup_untyped` finds an actor whose type your program doesn't have, so you can call its handlers by name. ([#92](https://github.com/paxsonsa/murmer-rs/pull/92))
 
 ### Changed
