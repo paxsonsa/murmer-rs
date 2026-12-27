@@ -55,7 +55,7 @@ trait Converter {
 }
 
 fn cluster() -> SimCluster {
-    let mut cluster = SimCluster::builder(1).node("a").node("b").node("c").build();
+    let cluster = SimCluster::builder(1).node("a").node("b").node("c").build();
     cluster.mesh();
     cluster
 }

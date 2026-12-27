@@ -23,8 +23,9 @@ class Worker(murmer.Actor):
         return [member.label for member in self.ctx.system.group(group).members]
 
     @murmer.handler
-    async def ask_next(self, group):
-        return await self.ctx.system.group(group).pick().whoami()
+    async def ask_in_turn(self, name, count):
+        group = self.ctx.system.group(name)
+        return [await group.pick().whoami() for _ in range(count)]
 
     @murmer.handler
     def die(self):
@@ -131,17 +132,20 @@ async def test_a_stopped_actor_leaves(start):
 
 async def test_using_groups_from_an_actor(start):
     async with murmer.System.local() as system:
-        system.start("other", Worker())
         worker = await start(system, "worker")
         await worker.check_in("worker", "all")
-        await worker.check_in("other", "all")
-        await worker.check_in("other", "all but me")
-        assert await worker.members("all") == ["other", "worker"]
+        for label in ("other/1", "other/2"):
+            system.start(label, Worker())
+            await worker.check_in(label, "all")
+            await worker.check_in(label, "others")
+        assert await worker.members("all") == ["other/1", "other/2", "worker"]
         assert await worker.members("empty") == []
-        assert await worker.ask_next("all but me") == "other"
+        answers = await worker.ask_in_turn("others", 8)
+        assert sorted(answers[:2]) == ["other/1", "other/2"]
+        assert answers == answers[:2] * 4
 
         with pytest.raises(murmer.HandlerError, match="no actors in group 'empty'"):
-            await worker.ask_next("empty")
+            await worker.ask_in_turn("empty", 1)
         with pytest.raises(murmer.HandlerError, match='no actor "typo" on this node') as caught:
             await worker.check_in("typo", "all")
         assert caught.value.type_name == "MurmerError"

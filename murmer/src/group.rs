@@ -68,6 +68,10 @@ impl<E: From<UntypedEndpoint>> Group<E> {
     /// The first pick is a random member, so that many callers with a group each
     /// don't all start with the same one.
     pub fn pick(&self) -> Option<E> {
+        self.take_turn().map(E::from)
+    }
+
+    fn take_turn(&self) -> Option<UntypedEndpoint> {
         let members = self.members.lock().unwrap();
         let mut turn = self.turn.lock().unwrap();
         let next = match &*turn {
@@ -82,13 +86,14 @@ impl<E: From<UntypedEndpoint>> Group<E> {
         };
         let (label, endpoint) = next.or_else(|| members.first_key_value())?;
         *turn = Turn::After(label.clone());
-        Some(endpoint.clone().into())
+        Some(endpoint.clone())
     }
 
     /// Everyone in the group right now, sorted by label.
     pub fn members(&self) -> Vec<E> {
-        let members = self.members.lock().unwrap();
-        members.values().cloned().map(E::from).collect()
+        // `E::from` can be anyone's code, so don't hold the lock while it runs.
+        let members: Vec<_> = self.members.lock().unwrap().values().cloned().collect();
+        members.into_iter().map(E::from).collect()
     }
 
     /// How many members the group has right now.
