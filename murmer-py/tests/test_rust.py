@@ -227,6 +227,33 @@ async def test_rust_calls_a_python_actor_that_dies(seed):
         assert "the process for 'dying' exited with code 3" in caught.value.error
 
 
+async def test_a_group_with_both(seed, start):
+    # JSON can't send the bytes in VALUES to the Python members.
+    async with await join(seed, codec=murmer.PickleCodec()) as system:
+        calls = []
+
+        class Counting(Model):
+            @murmer.handler
+            async def echo(self, values):
+                calls.append(values)
+                return await super().echo(values)
+
+        system.start("counting", Counting())
+        await start(system, "model")
+        for label in ("counting", "model"):
+            system.check_in(label, "models")
+
+        models = system.group("models")
+        members = await models.wait_for(3, timeout=15)
+        assert [member.label for member in members] == ["counting", "model", "subject"]
+        assert [await models.pick().echo(VALUES) for _ in range(3)] == [VALUES] * 3
+        assert len(calls) == 1
+
+        relay = await system.wait_for("relay")
+        assert await relay.echo_from_each("models", 3, VALUES) == [VALUES] * 3
+        assert len(calls) == 2
+
+
 async def test_a_label_taken_by_a_rust_actor(seed):
     async with await join(seed) as system:
         await system.wait_for("subject")

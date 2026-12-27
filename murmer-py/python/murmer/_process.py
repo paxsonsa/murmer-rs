@@ -4,8 +4,8 @@ The actor is registered in this process like any other one. Its ``ProcessHost``
 passes each call down a pipe, and ``_run`` answers it in the child process. The
 messages are tuples that start with one of these:
 
-    to the child:    call, answer, exit
-    to the parent:   ready, reply, lookup, ask, stop
+    to the child:    call, terminated, answer, exit
+    to the parent:   ready, reply, lookup, ask, stop, check_in, pick, members, watch
 
 The child is not a cluster node. When its actor calls another actor, the request
 goes back up the pipe and the parent makes the call.
@@ -41,6 +41,7 @@ from . import (
     _encode_error,
     _encode_exception,
     _Host,
+    _native,
 )
 
 # Forking would copy this process while tokio's threads are running in it.
@@ -92,6 +93,7 @@ class ProcessHost:
         self._label = label
         self._loop = asyncio.get_running_loop()
         self._replies: queue.SimpleQueue[bytes | None] = queue.SimpleQueue()
+        self._groups: dict[str, _native.Group] = {}
         self._registered = False
         self._closing = False
         self._gone = False
@@ -117,9 +119,15 @@ class ProcessHost:
         self.reader.start()
 
     def _murmer_dispatch(self, method: str, payload: bytes) -> bytes:
+        return self._request("call", method, payload)
+
+    def _murmer_terminated(self, label: str) -> bytes:
+        return self._request("terminated", label)
+
+    def _request(self, *message: Any) -> bytes:
         # If the process is gone, the reader has left a None in the queue.
         with contextlib.suppress(OSError):
-            self._pipe.send("call", method, payload)
+            self._pipe.send(*message)
         reply = self._replies.get()
         if reply is None:
             self._replies.put(None)
@@ -180,6 +188,29 @@ class ProcessHost:
     def _on_lookup(self, request: int, label: str) -> None:
         endpoint = self._system.lookup(label)
         self._answer(request, None if endpoint is None else endpoint._raw.is_rust)
+
+    def _on_check_in(self, request: int, label: str, group: str) -> None:
+        try:
+            self._answer(request, self._system.check_in(label, group))
+        except MurmerError as exc:
+            self._answer(request, exc)
+
+    def _on_pick(self, request: int, group: str) -> None:
+        picked = self._group(group).pick()
+        self._answer(request, picked and (picked[0], picked[1].is_rust))
+
+    def _on_members(self, request: int, group: str) -> None:
+        members = self._group(group).members()
+        self._answer(request, [(label, raw.is_rust) for label, raw in members])
+
+    def _group(self, name: str) -> _native.Group:
+        # Keep it, because it knows whose turn it is.
+        if name not in self._groups:
+            self._groups[name] = self._system._raw.group(name)
+        return self._groups[name]
+
+    def _on_watch(self, watcher: str, label: str) -> None:
+        self._system._raw.watch(watcher, label)
 
     def _on_ask(self, request: int, label: str, method: str, payload: bytes) -> None:
         ask = self._ask(request, label, method, payload)
@@ -247,6 +278,15 @@ class _Parent:
     def stop(self, label: str) -> None:
         self._pipe.send("stop", label)
 
+    def check_in(self, label: str, group: str) -> None:
+        self.request("check_in", label, group).result()
+
+    def group(self, name: str) -> _ParentGroup:
+        return _ParentGroup(self, name)
+
+    def watch(self, watcher: str, label: str) -> None:
+        self._pipe.send("watch", watcher, label)
+
     def request(self, kind: str, *rest: Any) -> Future:
         request, future = next(self._ids), Future()
         self._waiting[request] = future
@@ -267,6 +307,25 @@ class _ParentEndpoint:
 
     def call(self, method: str, payload: bytes) -> asyncio.Future:
         return asyncio.wrap_future(self._parent.request("ask", self._label, method, payload))
+
+
+class _ParentGroup:
+    """Stands in for the native ``Group``."""
+
+    def __init__(self, parent: _Parent, name: str) -> None:
+        self._parent = parent
+        self._name = name
+
+    def pick(self) -> tuple[str, _ParentEndpoint] | None:
+        picked = self._parent.request("pick", self._name).result()
+        return None if picked is None else self._labeled(*picked)
+
+    def members(self) -> list[tuple[str, _ParentEndpoint]]:
+        members = self._parent.request("members", self._name).result()
+        return [self._labeled(*member) for member in members]
+
+    def _labeled(self, label: str, is_rust: bool) -> tuple[str, _ParentEndpoint]:
+        return label, _ParentEndpoint(self._parent, label, is_rust)
 
 
 class _ChildSystem(System):
@@ -298,9 +357,9 @@ async def _run(
     kwargs: dict,
 ) -> None:
     parent = _Parent(pipe, facts)
-    calls: asyncio.Queue[tuple[str, bytes] | None] = asyncio.Queue()
+    messages: asyncio.Queue[tuple] = asyncio.Queue()
     threading.Thread(
-        target=_listen, args=(pipe, parent, asyncio.get_running_loop(), calls), daemon=True
+        target=_listen, args=(pipe, parent, asyncio.get_running_loop(), messages), daemon=True
     ).start()
 
     try:
@@ -310,8 +369,10 @@ async def _run(
         return
     pipe.send("ready")
 
-    while (call := await calls.get()) is not None:
-        reply = host._murmer_dispatch(*call)
+    answer = {"call": host._murmer_dispatch, "terminated": host._murmer_terminated}
+    while (message := await messages.get())[0] != "exit":
+        kind, *rest = message
+        reply = answer[kind](*rest)
         if not isinstance(reply, bytes):
             try:
                 reply = await reply
@@ -321,15 +382,15 @@ async def _run(
 
 
 def _listen(
-    pipe: _Pipe, parent: _Parent, loop: asyncio.AbstractEventLoop, calls: asyncio.Queue
+    pipe: _Pipe, parent: _Parent, loop: asyncio.AbstractEventLoop, messages: asyncio.Queue
 ) -> None:
     while True:
         try:
-            kind, *rest = pipe.connection.recv()
+            message = pipe.connection.recv()
         except (EOFError, OSError):
             # The parent is gone, so nobody wants what the actor is working on.
             os._exit(1)
-        if kind == "answer":
-            parent.answered(*rest)
+        if message[0] == "answer":
+            parent.answered(*message[1:])
         else:
-            loop.call_soon_threadsafe(calls.put_nowait, tuple(rest) if kind == "call" else None)
+            loop.call_soon_threadsafe(messages.put_nowait, message)
