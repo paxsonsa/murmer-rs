@@ -74,6 +74,7 @@
 
 use proc_macro::TokenStream;
 use quote::{format_ident, quote};
+use syn::ext::IdentExt;
 use syn::{DeriveInput, FnArg, ImplItem, ItemImpl, ReturnType, parse_macro_input};
 
 // =============================================================================
@@ -297,7 +298,9 @@ pub fn handlers(_attr: TokenStream, item: TokenStream) -> TokenStream {
                     quote! { pub #name: #ty }
                 });
                 quote! {
+                    // A call by name can have a misspelled argument in it.
                     #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+                    #[serde(deny_unknown_fields)]
                     pub struct #struct_name {
                         #(#fields),*
                     }
@@ -407,24 +410,14 @@ pub fn handlers(_attr: TokenStream, item: TokenStream) -> TokenStream {
             }
         };
 
+        // What a caller without the message type sends. See `murmer::untyped`.
+        let by_name = format!("@{}", h.method_name.unraw());
+
         quote! {
-            <#msg_type as murmer::RemoteMessage>::TYPE_ID => {
-                let (msg, _): (#msg_type, _) =
-                    murmer::__reexport::bincode::serde::decode_from_slice(
-                        payload,
-                        murmer::__reexport::bincode::config::standard(),
-                    )
-                    .map_err(|e| murmer::DispatchError::DeserializeFailed(
-                        e.to_string(),
-                    ))?;
+            <#msg_type as murmer::RemoteMessage>::TYPE_ID | #by_name => {
+                let msg: #msg_type = murmer::untyped::decode(message_type, payload)?;
                 let result = #handler_call;
-                murmer::__reexport::bincode::serde::encode_to_vec(
-                    result,
-                    murmer::__reexport::bincode::config::standard(),
-                )
-                .map_err(|e| murmer::DispatchError::SerializeFailed(
-                    e.to_string(),
-                ))
+                (&murmer::untyped::Returned(&result)).encode(message_type)
             }
         }
     });
@@ -438,6 +431,8 @@ pub fn handlers(_attr: TokenStream, item: TokenStream) -> TokenStream {
                 message_type: &'a str,
                 payload: &'a [u8],
             ) -> Result<Vec<u8>, murmer::DispatchError> {
+                #[allow(unused_imports)]
+                use murmer::untyped::{EncodeResult as _, EncodeValue as _};
                 match message_type {
                     #(#match_arms)*
                     __other => Err(murmer::DispatchError::UnknownMessageType(

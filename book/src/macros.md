@@ -51,12 +51,14 @@ From the above, the macro produces:
 
 ```rust,ignore
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DoThing { pub name: String, pub count: u32 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GetStatus;  // no extra params → unit struct
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FetchData { pub url: String }
 ```
 
@@ -80,7 +82,7 @@ impl Handler<DoThing> for MyActor {
 impl AsyncHandler<FetchData> for MyActor { /* ... */ }
 ```
 
-**RemoteDispatch** — a wire-format dispatch table that routes serialized messages by their `TYPE_ID`. This enables cross-node delivery without the sender knowing the concrete handler:
+**RemoteDispatch** — a wire-format dispatch table that routes serialized messages by their `TYPE_ID`. This enables cross-node delivery without the sender knowing the concrete handler. Each handler also answers to `@` and its name, for [callers that don't have the message type](./discovery.md#calling-an-actor-without-its-type), like Python programs:
 
 ```rust,ignore
 impl RemoteDispatch for MyActor {
@@ -88,9 +90,9 @@ impl RemoteDispatch for MyActor {
         -> Result<Vec<u8>, DispatchError>
     {
         match message_type {
-            "MyActor::do_thing" => { /* deserialize DoThing, call handler, serialize result */ }
-            "MyActor::get_status" => { /* ... */ }
-            "MyActor::fetch_data" => { /* ... */ }
+            "MyActor::do_thing" | "@do_thing" => { /* deserialize DoThing, call handler, serialize result */ }
+            "MyActor::get_status" | "@get_status" => { /* ... */ }
+            "MyActor::fetch_data" | "@fetch_data" => { /* ... */ }
             _ => Err(DispatchError::UnknownMessageType(..))
         }
     }

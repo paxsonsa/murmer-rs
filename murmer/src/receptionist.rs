@@ -43,6 +43,7 @@ use crate::oplog::{Op, OpLog, OpType, VersionVector};
 use crate::ready::ReadyHandle;
 use crate::runtime::{Runtime, SpawnHandle, TokioRuntime};
 use crate::supervisor::{run_supervisor, should_restart};
+use crate::untyped::{Route, UntypedEndpoint};
 use crate::wire::{DispatchRequest, EnvelopeProxy, RemoteInvocation, ResponseRegistry};
 
 // =============================================================================
@@ -173,6 +174,10 @@ impl<A: Actor + 'static> ErasedEndpointFactory for LocalEndpointFactory<A> {
 // =============================================================================
 // ACTOR ENTRY
 // =============================================================================
+
+/// Stands in for the type of an actor whose type this program doesn't have. No
+/// typed lookup or listing can match it.
+struct UnknownActor;
 
 /// What the receptionist stores per actor. No actor type parameter.
 pub(crate) struct ActorEntry {
@@ -1042,7 +1047,7 @@ impl Receptionist {
         node_id: &str,
         visibility: Visibility,
     ) {
-        let entry = ActorEntry {
+        self.insert_remote_entry(ActorEntry {
             label: label.to_string(),
             type_id: TypeId::of::<A>(),
             actor_type_name: std::any::type_name::<A>().to_string(),
@@ -1053,20 +1058,49 @@ impl Receptionist {
             keys: Vec::new(),
             node_id: node_id.to_string(),
             visibility,
+        });
+    }
+
+    /// Register a remote actor whose type this program doesn't have, such as one
+    /// written in another language. Only [`lookup_untyped`](Self::lookup_untyped)
+    /// finds it.
+    pub(crate) fn register_untyped_from_node(
+        &self,
+        label: &str,
+        actor_type_name: &str,
+        wire_tx: mpsc::UnboundedSender<RemoteInvocation>,
+        response_registry: ResponseRegistry,
+        node_id: &str,
+        visibility: Visibility,
+    ) {
+        self.insert_remote_entry(ActorEntry {
+            label: label.to_string(),
+            type_id: TypeId::of::<UnknownActor>(),
+            actor_type_name: actor_type_name.to_string(),
+            location: EntryLocation::Remote {
+                wire_tx,
+                response_registry,
+            },
+            keys: Vec::new(),
+            node_id: node_id.to_string(),
+            visibility,
+        });
+    }
+
+    fn insert_remote_entry(&self, entry: ActorEntry) {
+        let registered = ActorEvent::Registered {
+            label: entry.label.clone(),
+            actor_type: entry.actor_type_name.clone(),
+            visibility: entry.visibility,
         };
+        instrument::actor_started(&entry.actor_type_name);
+        instrument::receptionist_registration();
         self.inner
             .entries
             .lock()
             .unwrap()
-            .insert(label.to_string(), entry);
-
-        instrument::actor_started(std::any::type_name::<A>());
-        instrument::receptionist_registration();
-        self.emit(ActorEvent::Registered {
-            label: label.to_string(),
-            actor_type: std::any::type_name::<A>().to_string(),
-            visibility,
-        });
+            .insert(entry.label.clone(), entry);
+        self.emit(registered);
     }
 
     /// Deregister an actor. Idempotent — no-op if already gone.
@@ -1279,6 +1313,40 @@ impl Receptionist {
                 response_registry.clone(),
             )),
         }
+    }
+
+    /// Look up an actor of any type by label, to call its handlers by name.
+    ///
+    /// Unlike [`lookup`](Self::lookup), this finds actors whose type this program
+    /// doesn't have. See [`untyped`](crate::untyped).
+    ///
+    /// # Examples
+    ///
+    /// ```rust,ignore
+    /// let counter = receptionist.lookup_untyped("counter/0").unwrap();
+    /// let reply = counter.call("increment", rmp_serde::to_vec(&(1,))?).await?;
+    /// ```
+    pub fn lookup_untyped(&self, label: &str) -> Option<UntypedEndpoint> {
+        instrument::receptionist_lookup();
+        let entries = self.inner.entries.lock().unwrap();
+        let entry = entries.get(label)?;
+        let route = match &entry.location {
+            EntryLocation::Local { dispatch_tx, .. } => Route::Local {
+                dispatch_tx: dispatch_tx.clone(),
+            },
+            EntryLocation::Remote {
+                wire_tx,
+                response_registry,
+            } => Route::Remote {
+                wire_tx: wire_tx.clone(),
+                response_registry: response_registry.clone(),
+            },
+        };
+        Some(UntypedEndpoint::new(
+            entry.label.clone(),
+            entry.actor_type_name.clone(),
+            route,
+        ))
     }
 
     /// Get the dispatch channel for a call from another machine. Returns `None`

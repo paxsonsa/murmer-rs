@@ -170,6 +170,7 @@
 //! - [`receptionist`] — actor discovery and subscriptions
 //! - [`lifecycle`] — supervision, restart policies, and actor factories
 //! - [`router`] — round-robin and broadcast routing across actor pools
+//! - [`untyped`] — calling an actor by handler name, which is how Python calls Rust
 
 // Allow proc-macro-generated code (e.g. `#[handlers]`) to reference `murmer::`
 // and `::murmer::` when used inside this crate — same pattern as serde.
@@ -197,6 +198,7 @@ pub mod runtime;
 pub mod sim;
 pub mod supervisor;
 pub mod system;
+pub mod untyped;
 pub mod wire;
 
 /// Re-export dependencies so generated code can reference them without the user
@@ -301,6 +303,7 @@ pub use runtime::{Runtime, SpawnHandle, TokioRuntime};
 #[cfg(feature = "sim")]
 pub use sim::{SimRuntime, SimWorld};
 pub use system::System;
+pub use untyped::{CallError, UntypedEndpoint};
 pub use wire::{
     DispatchRequest, RemoteInvocation, RemoteResponse, ReplySender, ResponseRegistry, SendError,
 };

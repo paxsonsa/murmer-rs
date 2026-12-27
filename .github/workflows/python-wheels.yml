@@ -53,6 +53,13 @@ jobs:
           # Linux only. Builds in a container with an old glibc, so the wheel
           # runs on older distributions too.
           manylinux: auto
+      # On Linux, the container above runs as root, and `target/` is root's now. So
+      # these get a folder of their own.
+      - name: Build the Rust programs the tests call
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
+          echo "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" >> "$GITHUB_ENV"
+          cargo build --locked --examples
       # One wheel covers every Python, so test the oldest and the newest.
       - name: Test on Python 3.10
         run: uv run --isolated --no-project --python 3.10 --with "$(ls dist/*.whl)" --with pytest --with pytest-asyncio pytest -q

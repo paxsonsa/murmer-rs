@@ -273,8 +273,9 @@ pub(crate) fn starts_after_a_gap(ops: &[Op], receptionist: &Receptionist) -> boo
         .is_some_and(|op| op.seq > receptionist.version_vector().get(&op.node_id) + 1)
 }
 
-/// Apply ops received from a peer. For Register ops where we know the actor
-/// type, creates the remote endpoint plumbing. Unknown types get no endpoint.
+/// Apply ops received from a peer. A Register op creates the remote endpoint
+/// plumbing. If we don't have the actor's type, the actor can still be called by
+/// name (see [`untyped`](crate::untyped)).
 ///
 /// Ops are applied in log order, and ones we have already seen are skipped.
 pub fn apply_remote_ops(
@@ -303,13 +304,12 @@ pub fn apply_remote_ops(
             continue;
         }
 
-        // Tracks the VersionVector and emits events (Register events are emitted
-        // even for unknown types).
+        // Tracks the VersionVector and emits events.
         if !receptionist.apply_op(op) {
             continue;
         }
 
-        // For Register ops where we know the type, set up the remote endpoint.
+        // For Register ops, set up the remote endpoint.
         if let OpType::Register {
             label,
             actor_type_name,
@@ -323,15 +323,15 @@ pub fn apply_remote_ops(
                 continue;
             }
 
+            if !receptionist.claim_label_for(label, &op.node_id) {
+                continue;
+            }
+
+            let (wire_tx, wire_rx) = mpsc::unbounded_channel();
+            let response_registry = ResponseRegistry::new();
+
+            // Register the remote actor, passing through its visibility
             if let Some(factory) = type_registry.get(actor_type_name) {
-                if !receptionist.claim_label_for(label, &op.node_id) {
-                    continue;
-                }
-
-                let (wire_tx, wire_rx) = mpsc::unbounded_channel();
-                let response_registry = ResponseRegistry::new();
-
-                // Register the remote actor, passing through its visibility
                 factory(
                     receptionist,
                     label,
@@ -340,44 +340,49 @@ pub fn apply_remote_ops(
                     &op.node_id,
                     *visibility,
                 );
-                receptionist.add_to_remote_groups(label, &op.node_id, key_ids);
-
-                // Nodes only write ops for actors they host, so op.node_id is the
-                // actor's home. It is also the key in Transport.connections. If
-                // the connection has dropped, the stream writer fails fast.
-                let target_node_id = op.node_id.clone();
-
-                // Route through the Runtime seam (not a raw tokio::spawn) so this
-                // is sim-runnable: under SimWorld a raw spawn calls Handle::current
-                // and panics ("no reactor"). This is the FIRST site a cross-node
-                // consumer hits — it fires the moment a remote actor registration
-                // syncs here. The runtime is already in scope (2nd arg below).
-                receptionist
-                    .runtime()
-                    .spawn(Box::pin(remote::run_actor_stream_writer(
-                        Arc::clone(net),
-                        receptionist.runtime().clone(),
-                        target_node_id,
-                        label.clone(),
-                        wire_rx,
-                        response_registry,
-                    )));
-
-                let _ = event_tx.send(ClusterEvent::ActorRegistered {
-                    label: label.clone(),
-                    node_id: op.node_id.clone(),
-                    actor_type: actor_type_name.clone(),
-                });
-
-                tracing::info!(
-                    "Registered remote actor {label} (type {actor_type_name}) from node {}",
-                    op.node_id
-                );
             } else {
-                tracing::debug!(
-                    "Unknown actor type {actor_type_name} for {label}, no endpoint created"
+                receptionist.register_untyped_from_node(
+                    label,
+                    actor_type_name,
+                    wire_tx,
+                    response_registry.clone(),
+                    &op.node_id,
+                    *visibility,
                 );
             }
+            receptionist.add_to_remote_groups(label, &op.node_id, key_ids);
+
+            // Nodes only write ops for actors they host, so op.node_id is the
+            // actor's home. It is also the key in Transport.connections. If
+            // the connection has dropped, the stream writer fails fast.
+            let target_node_id = op.node_id.clone();
+
+            // Route through the Runtime seam (not a raw tokio::spawn) so this
+            // is sim-runnable: under SimWorld a raw spawn calls Handle::current
+            // and panics ("no reactor"). This is the FIRST site a cross-node
+            // consumer hits — it fires the moment a remote actor registration
+            // syncs here. The runtime is already in scope (2nd arg below).
+            receptionist
+                .runtime()
+                .spawn(Box::pin(remote::run_actor_stream_writer(
+                    Arc::clone(net),
+                    receptionist.runtime().clone(),
+                    target_node_id,
+                    label.clone(),
+                    wire_rx,
+                    response_registry,
+                )));
+
+            let _ = event_tx.send(ClusterEvent::ActorRegistered {
+                label: label.clone(),
+                node_id: op.node_id.clone(),
+                actor_type: actor_type_name.clone(),
+            });
+
+            tracing::info!(
+                "Registered remote actor {label} (type {actor_type_name}) from node {}",
+                op.node_id
+            );
         }
     }
 }

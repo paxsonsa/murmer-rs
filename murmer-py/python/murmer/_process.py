@@ -178,7 +178,8 @@ class ProcessHost:
         self._system.stop(label)
 
     def _on_lookup(self, request: int, label: str) -> None:
-        self._answer(request, self._system.lookup(label) is not None)
+        endpoint = self._system.lookup(label)
+        self._answer(request, None if endpoint is None else endpoint._raw.is_rust)
 
     def _on_ask(self, request: int, label: str, method: str, payload: bytes) -> None:
         ask = self._ask(request, label, method, payload)
@@ -240,8 +241,8 @@ class _Parent:
         self.__dict__.update(facts)
 
     def lookup(self, label: str) -> _ParentEndpoint | None:
-        found = self.request("lookup", label).result()
-        return _ParentEndpoint(self, label) if found else None
+        is_rust = self.request("lookup", label).result()
+        return None if is_rust is None else _ParentEndpoint(self, label, is_rust)
 
     def stop(self, label: str) -> None:
         self._pipe.send("stop", label)
@@ -259,9 +260,10 @@ class _Parent:
 class _ParentEndpoint:
     """Stands in for the native ``Endpoint``."""
 
-    def __init__(self, parent: _Parent, label: str) -> None:
+    def __init__(self, parent: _Parent, label: str, is_rust: bool) -> None:
         self._parent = parent
         self._label = label
+        self.is_rust = is_rust
 
     def call(self, method: str, payload: bytes) -> asyncio.Future:
         return asyncio.wrap_future(self._parent.request("ask", self._label, method, payload))

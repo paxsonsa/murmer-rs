@@ -20,6 +20,8 @@ OUTPUT = {
     ],
     "worker_pool.py": ["primes below 200000: 17984"],
 }
+# These need another program running, so they have a test of their own.
+IN_PAIRS = {"cluster_counter.py", "call_rust.py"}
 
 
 def run(name, *args):
@@ -31,7 +33,7 @@ def run(name, *args):
 
 
 @pytest.mark.parametrize(
-    "name", sorted(p.name for p in EXAMPLES.glob("*.py") if p.name != "cluster_counter.py")
+    "name", sorted({p.name for p in EXAMPLES.glob("*.py")} - IN_PAIRS)
 )
 def test_example(name):
     assert run(name) == OUTPUT[name]
@@ -49,6 +51,25 @@ def test_cluster_counter():
         first = run("cluster_counter.py", "call", seed)
         second = run("cluster_counter.py", "call", seed)
         assert first + second == [f"count: {n}" for n in range(1, 7)]
+    finally:
+        server.kill()
+        server.communicate()
+
+
+def test_call_rust():
+    server = subprocess.Popen(
+        ["cargo", "run", "--locked", "--quiet", "--example", "inventory"],
+        cwd=EXAMPLES.parent,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        seed = server.stdout.readline().removeprefix("seed: ").strip()
+        assert run("call_rust.py", seed) == [
+            "mugs: 3",
+            "mugs: 2",
+            "couldn't take 5: only 2 left",
+        ]
     finally:
         server.kill()
         server.communicate()

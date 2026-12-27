@@ -19,6 +19,12 @@
 //! ordinary `#[handlers]` machinery, Python actors get local dispatch, remote
 //! dispatch over QUIC, registry replication, and visibility for free.
 //!
+//! # Calling a Rust actor
+//!
+//! A Rust actor is any other type. This module doesn't have those types, so it
+//! calls their handlers by name (see `murmer::untyped`). The arguments travel as
+//! MessagePack, which `msgpack.rs` converts to and from Python values.
+//!
 //! # Threads
 //!
 //! - Sync Python handlers run on tokio's blocking pool, so a slow handler never
@@ -32,6 +38,8 @@
 //! The tokio threads keep running while Python exits, so they only enter Python
 //! through [`with_python`], which stops letting them in at that point.
 
+mod msgpack;
+
 use std::future::Future;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, LazyLock, PoisonError, RwLock};
@@ -39,6 +47,7 @@ use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 use murmer::cluster::config::{ClusterConfig, Discovery};
 use murmer::cluster::sync::{SpawnRegistry, TypeRegistry};
 use murmer::prelude::*;
+use murmer::{CallError, UntypedEndpoint};
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyValueError};
 use pyo3::prelude::*;
@@ -59,6 +68,12 @@ create_exception!(
     ActorUnavailable,
     MurmerError,
     "The target actor is stopped or its node is unreachable."
+);
+create_exception!(
+    murmer,
+    UnknownHandler,
+    MurmerError,
+    "The actor has no handler with that name."
 );
 
 // =============================================================================
@@ -464,14 +479,20 @@ impl PySystem {
                 )));
             }
         };
-        Ok(PyEndpoint { ep })
+        Ok(PyEndpoint(Target::Python(ep)))
     }
 
     /// Look up an actor by label, local or remote. `None` if not known here.
     fn lookup(&self, label: &str) -> Option<PyEndpoint> {
-        self.system
-            .lookup::<PyActor>(label)
-            .map(|ep| PyEndpoint { ep })
+        // Ask what the actor is before asking for a Python one. The other way
+        // round, a Python actor that registers in between looks like a Rust one.
+        let any = self.system.lookup_untyped(label)?;
+        let target = if any.actor_type() == std::any::type_name::<PyActor>() {
+            Target::Python(self.system.lookup::<PyActor>(label)?)
+        } else {
+            Target::Rust(any)
+        };
+        Some(PyEndpoint(target))
     }
 
     /// Stop a local actor by label.
@@ -537,36 +558,79 @@ impl<'py> IntoPyObject<'py> for ReplyPayload {
     }
 }
 
-/// A handle to a Python actor, local or remote.
+// The first byte of a reply. A Python actor's `_Host` writes the first two itself.
+const OK: u8 = 0;
+const ERR: u8 = 1;
+const WRONG_ARGUMENTS: u8 = 2;
+
+/// A handle to an actor, local or remote.
 #[pyclass(name = "Endpoint", module = "murmer._murmer", frozen)]
-pub struct PyEndpoint {
-    ep: Endpoint<PyActor>,
+pub struct PyEndpoint(Target);
+
+enum Target {
+    Python(Endpoint<PyActor>),
+    Rust(UntypedEndpoint),
 }
 
 #[pymethods]
 impl PyEndpoint {
+    /// Whether the actor is written in Rust, so its arguments have to go through
+    /// `pack` and its replies through `unpack`.
+    #[getter]
+    fn is_rust(&self) -> bool {
+        matches!(self.0, Target::Rust(_))
+    }
+
     /// Send `payload` to handler `method`. Returns an awaitable resolving to
-    /// the handler's reply bytes.
+    /// the handler's reply bytes, which start with a tag.
     fn call<'py>(
         &self,
         py: Python<'py>,
         method: String,
         payload: &[u8],
     ) -> PyResult<Bound<'py, PyAny>> {
-        let ep = self.ep.clone();
         let payload = payload.to_vec();
-        into_awaitable(py, async move {
-            match ep.call(method, payload).await {
-                Ok(Ok(bytes)) => Ok(ReplyPayload(bytes)),
-                Ok(Err(msg)) => Err(MurmerError::new_err(msg)),
-                Err(
-                    e @ (SendError::MailboxClosed
-                    | SendError::ResponseDropped
-                    | SendError::WireClosed),
-                ) => Err(ActorUnavailable::new_err(e.to_string())),
-                Err(e) => Err(MurmerError::new_err(e.to_string())),
+        match &self.0 {
+            Target::Python(ep) => {
+                let ep = ep.clone();
+                into_awaitable(py, async move {
+                    match ep.call(method, payload).await {
+                        Ok(Ok(bytes)) => Ok(ReplyPayload(bytes)),
+                        Ok(Err(msg)) => Err(MurmerError::new_err(msg)),
+                        Err(e) => Err(send_error(e)),
+                    }
+                })
             }
-        })
+            Target::Rust(ep) => {
+                let ep = ep.clone();
+                into_awaitable(py, async move { call_rust(ep, &method, payload).await })
+            }
+        }
+    }
+}
+
+async fn call_rust(ep: UntypedEndpoint, method: &str, args: Vec<u8>) -> PyResult<ReplyPayload> {
+    let (tag, body) = match ep.call(method, args).await {
+        Ok(value) => (OK, value),
+        Err(CallError::Handler(error)) => (ERR, error),
+        Err(CallError::WrongArguments(why)) => (WRONG_ARGUMENTS, why.into_bytes()),
+        Err(CallError::UnknownHandler(_)) => {
+            return Err(UnknownHandler::new_err(format!(
+                "{} has no handler {method:?}, or its node runs murmer 0.5.3 or older",
+                ep.actor_type()
+            )));
+        }
+        Err(CallError::Send(e)) => return Err(send_error(e)),
+    };
+    Ok(ReplyPayload([&[tag], &body[..]].concat()))
+}
+
+fn send_error(e: SendError) -> PyErr {
+    match e {
+        SendError::MailboxClosed | SendError::ResponseDropped | SendError::WireClosed => {
+            ActorUnavailable::new_err(e.to_string())
+        }
+        e => MurmerError::new_err(e.to_string()),
     }
 }
 
@@ -592,8 +656,11 @@ fn _murmer(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(init_logging, m)?)?;
     m.add_class::<PySystem>()?;
     m.add_class::<PyEndpoint>()?;
+    m.add_function(wrap_pyfunction!(msgpack::pack, m)?)?;
+    m.add_function(wrap_pyfunction!(msgpack::unpack, m)?)?;
     m.add("MurmerError", m.py().get_type::<MurmerError>())?;
     m.add("ActorUnavailable", m.py().get_type::<ActorUnavailable>())?;
+    m.add("UnknownHandler", m.py().get_type::<UnknownHandler>())?;
     m.py()
         .import("atexit")?
         .call_method1("register", (wrap_pyfunction!(close_python, m)?,))?;

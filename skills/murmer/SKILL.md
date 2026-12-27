@@ -10,7 +10,7 @@ An actor is an object with its own state that handles one message at a time. You
 
 ## Before you write code
 
-1. Pick the language the project already uses. Rust and Python actors can't call each other, so everything that has to talk needs to be in one language.
+1. Pick the language the project already uses. If you need both, Python can call Rust actors, but Rust can't call Python ones.
 2. Start with `System::local()` or `System.local()`. There's no networking to set up, and the actors don't change when you move to a cluster.
 3. Only use a cluster if the user needs more than one machine or process.
 4. Check which version of murmer is installed. If this file and the installed version disagree, go by the installed version and tell the user.
@@ -174,6 +174,8 @@ Rules for handlers:
 - Arguments and return values have to be JSON types unless you pass a different `codec`. A tuple arrives as a list. Every node needs the same codec.
 - Inside an actor, get to other actors through `self.ctx.system`. Your class has to inherit from `murmer.Actor` for that.
 
+To call a Rust actor, use its label and the Rust handler's name, like `await system.lookup("inventory").take("mug", 1)`. Pass the arguments all by position or all by name, not a mix. If the handler returns an `Err`, you get `murmer.HandlerError`, and its `error` attribute has the value from the `Err`. This needs a murmer version newer than 0.5.3 on both nodes.
+
 If a handler raises, the caller gets `murmer.HandlerError` and the actor keeps running. If the actor is gone, the caller gets `murmer.ActorUnavailable`. Both are kinds of `murmer.MurmerError`.
 
 If an actor does heavy work in Python code, give it its own process. Python runs one thread of Python code at a time, so in the same process it slows everything else down, even as a plain `def`, and several actors won't finish any sooner than one. This needs murmer 0.5.2 or newer. If you're stuck on an older one, run the actor in a separate program that joins the cluster.
@@ -303,7 +305,7 @@ Call `system.shutdown().await` before the program ends, so the other nodes hear 
 
 Don't try to build these around it without asking the user:
 
-- Rust and Python actors calling each other.
+- Rust actors calling Python ones.
 - Restart policies, watches, routers and edge clients in Python. They only exist in Rust.
 - Saving an actor's state. It's gone when the actor stops, so write it to a file or a database yourself.
 
