@@ -1,6 +1,8 @@
-"""Calling Rust actors. They run in a separate program, ``rust_node.rs``."""
+"""Calls between Python and Rust. The Rust actors run in ``rust_node.rs``."""
 
 import contextlib
+import dataclasses
+import os
 import subprocess
 from pathlib import Path
 
@@ -91,7 +93,7 @@ async def test_errors(seed):
             await subject.missing()
         with pytest.raises(TypeError, match="all by position or all by name"):
             await subject.join("a", b="b")
-        with pytest.raises(TypeError, match="can't send a set to a Rust actor"):
+        with pytest.raises(TypeError, match="can't send a set to Rust"):
             await subject.join({1, 2})
 
 
@@ -130,6 +132,99 @@ async def test_calling_from_an_actor(seed):
             type_name, message = await caller.relay("a", 2)
             assert type_name == "TypeError"
             assert "integer `2`, expected a string" in message
+
+
+# =============================================================================
+# Rust calling Python
+# =============================================================================
+
+
+@dataclasses.dataclass
+class Point:
+    x: int
+
+
+class Model(murmer.Actor):
+    """What the ``Model`` trait in ``rust_node.rs`` describes."""
+
+    @murmer.handler
+    async def echo(self, values):
+        assert isinstance(values["bytes"], bytes)
+        return values
+
+    @murmer.handler
+    def describe(self, name, size, unit="cm", *, scale=1):
+        return f"{name} {size * scale}{unit}"
+
+    @murmer.handler
+    async def nothing(self):
+        pass
+
+    @murmer.handler
+    def fail(self, message):
+        raise ValueError("\ud800" if message == "surrogate" else message)
+
+    @murmer.handler
+    def unsendable(self):
+        return Point(1)
+
+    @murmer.handler
+    async def wrong_name(self, text):
+        pass
+
+    @murmer.handler
+    def wrong_type(self):
+        return "one"
+
+    @murmer.handler
+    def end_process(self):
+        os._exit(3)
+
+
+@pytest.fixture(params=["here", "own process"])
+def start(request):
+    async def start(system, label):
+        if request.param == "here":
+            return system.start(label, Model())
+        return await system.start_process(label, Model)
+
+    return start
+
+
+async def test_rust_calls_python(seed, start):
+    # Python nodes can use any codec between themselves. Rust doesn't see it.
+    async with await join(seed, codec=murmer.PickleCodec()) as system:
+        relay = await system.wait_for("relay")
+        model = await start(system, "model")
+
+        assert await relay.echo_from("model", VALUES) == VALUES
+        # Rust has these two the other way round, and leaves the rest to Python.
+        assert await relay.call("model", "describe") == "ada 2cm"
+        assert await relay.call("model", "nothing") == "()"
+
+        async def error(handler):
+            with pytest.raises(murmer.HandlerError) as caught:
+                await relay.call("model", handler)
+            return caught.value.error
+
+        assert await error("fail") == "remote error: ValueError: on purpose"
+        assert "ValueError" in await error("fail with a surrogate")
+        assert "TypeError: can't send a Point to Rust" in await error("unsendable")
+        assert 'no handler named "missing"' in await error("missing")
+        assert "unexpected keyword argument 'txt'" in await error("wrong_name")
+        assert 'string "one", expected u32' in await error("wrong_type")
+
+        # The actor is fine after all that, and Python callers don't notice Rust.
+        assert await model.describe("bob", 1, scale=3) == "bob 3cm"
+
+
+async def test_rust_calls_a_python_actor_that_dies(seed):
+    async with await join(seed) as system:
+        relay = await system.wait_for("relay")
+        await system.start_process("dying", Model)
+        with pytest.raises(murmer.HandlerError) as caught:
+            await relay.call("dying", "end_process")
+        assert "the process for 'dying' exited with code 3" in caught.value.error
 
 
 async def test_a_label_taken_by_a_rust_actor(seed):
@@ -203,5 +298,5 @@ def test_a_list_that_contains_itself():
 
 
 def test_a_reply_that_nests_too_deep():
-    with pytest.raises(murmer.MurmerError, match="can't read the reply"):
+    with pytest.raises(murmer.MurmerError, match="can't read what Rust sent"):
         _murmer.unpack(b"\x91" * 100_000 + b"\xc0")

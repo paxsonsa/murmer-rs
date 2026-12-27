@@ -15,15 +15,18 @@
 //! ```
 //!
 //! `method` names a `@handler` method on the Python object and `payload` is
-//! the codec-encoded `(args, kwargs)`. Because that message goes through the
-//! ordinary `#[handlers]` machinery, Python actors get local dispatch, remote
-//! dispatch over QUIC, registry replication, and visibility for free.
+//! the codec-encoded `(args, kwargs)`. It's an ordinary murmer message, so Python
+//! actors get local dispatch, remote dispatch over QUIC, registry replication, and
+//! visibility for free.
 //!
-//! # Calling a Rust actor
+//! # Calls between Rust and Python
 //!
 //! A Rust actor is any other type. This module doesn't have those types, so it
-//! calls their handlers by name (see `murmer::untyped`). The arguments travel as
-//! MessagePack, which `msgpack.rs` converts to and from Python values.
+//! calls their handlers by name (see `murmer::untyped`). A Rust program doesn't have
+//! [`PyActor`], so it calls Python handlers the same way.
+//!
+//! Those calls carry MessagePack in both directions, whatever codec the Python
+//! nodes use. `msgpack.rs` converts it to and from Python values.
 //!
 //! # Threads
 //!
@@ -47,12 +50,14 @@ use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 use murmer::cluster::config::{ClusterConfig, Discovery};
 use murmer::cluster::sync::{SpawnRegistry, TypeRegistry};
 use murmer::prelude::*;
+use murmer::untyped::{self, EncodeResult};
 use murmer::{CallError, UntypedEndpoint};
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use pyo3::{IntoPyObjectExt, intern};
+use serde::{Deserialize, Serialize};
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 use tokio::task::{AbortHandle, JoinSet};
@@ -267,32 +272,91 @@ impl Actor for PyActor {
     type State = PyActorState;
 }
 
-#[handlers]
-impl PyActor {
-    #[handler]
-    async fn call(
+/// A call from another Python actor or program.
+#[derive(Debug, Clone, Serialize, Deserialize, Message)]
+#[message(result = ReplyBytes, remote = "PyActor::call")]
+struct Call {
+    method: String,
+    payload: Vec<u8>,
+}
+
+impl AsyncHandler<Call> for PyActor {
+    async fn handle(
         &mut self,
         _ctx: &ActorContext<Self>,
         state: &mut PyActorState,
-        method: String,
-        payload: Vec<u8>,
-    ) -> Result<Vec<u8>, String> {
-        invoke(
-            state.host.clone(),
-            state.event_loop.clone(),
-            method,
-            payload,
-        )
-        .await
+        call: Call,
+    ) -> ReplyBytes {
+        invoke(state, call).await
     }
 }
 
-async fn invoke(
-    host: Arc<Py<PyAny>>,
-    event_loop: EventLoop,
-    method: String,
-    payload: Vec<u8>,
-) -> ReplyBytes {
+/// `#[handlers]` can't write this one, because it doesn't know the names of the
+/// Python handlers.
+impl RemoteDispatch for PyActor {
+    async fn dispatch_remote<'a>(
+        &'a mut self,
+        ctx: &'a ActorContext<Self>,
+        state: &'a mut PyActorState,
+        message_type: &'a str,
+        payload: &'a [u8],
+    ) -> Result<Vec<u8>, DispatchError> {
+        if message_type == Call::TYPE_ID {
+            let call = untyped::decode(message_type, payload)?;
+            let reply = self.handle(ctx, state, call).await;
+            return untyped::Returned(&reply).encode(message_type);
+        }
+        let unknown = || DispatchError::UnknownMessageType(message_type.into());
+        if untyped::handler_name(message_type).is_none() {
+            return Err(unknown());
+        }
+
+        // From Rust. The host sees the `@` in the name too, and answers in
+        // MessagePack. A value is in the right format already, but an error isn't.
+        let call = Call {
+            method: message_type.into(),
+            payload: payload.into(),
+        };
+        let error = match invoke(state, call).await {
+            Ok(reply) if reply.first() != Some(&ERR) => return Ok(reply),
+            Ok(reply) => match serde_json::from_slice(&reply[1..]) {
+                Ok(ErrorRecord { kind, .. }) if kind == "murmer.UnknownHandler" => {
+                    return Err(unknown());
+                }
+                Ok(ErrorRecord { kind, message, .. }) if kind == "murmer.ActorUnavailable" => {
+                    message
+                }
+                Ok(ErrorRecord {
+                    kind,
+                    message,
+                    traceback,
+                }) => {
+                    // A Python caller gets the traceback, but Rust has no place for it.
+                    let label = ctx.label();
+                    tracing::warn!("{label:?} raised an exception for a Rust caller\n{traceback}");
+                    format!("{kind}: {message}")
+                }
+                // Python allows text in an exception that isn't valid Unicode.
+                Err(_) => String::from_utf8_lossy(&reply[1..]).into_owned(),
+            },
+            Err(error) => error,
+        };
+        untyped::raise(&error)
+    }
+}
+
+/// What `_encode_error` in `__init__.py` writes.
+#[derive(Deserialize)]
+struct ErrorRecord {
+    #[serde(rename = "type")]
+    kind: String,
+    message: String,
+    traceback: String,
+}
+
+async fn invoke(state: &PyActorState, call: Call) -> ReplyBytes {
+    let Call { method, payload } = call;
+    let (host, event_loop) = (state.host.clone(), state.event_loop.clone());
     let (reply, replied) = oneshot::channel();
     // `Some` if a regular handler ran to completion. `None` if an async handler
     // is now running on the loop and will answer through `reply`.
@@ -356,9 +420,8 @@ fn parse_seed(s: &str) -> PyResult<iroh::EndpointAddr> {
 }
 
 /// The cluster needs to know how to build a remote endpoint for `PyActor` when
-/// another node's registration replicates here. `#[handlers]` already emits a
-/// linkme entry for that, but registering explicitly keeps the binding from
-/// depending on link-time collection working inside a Python extension module.
+/// another node's registration replicates here. `#[handlers]` does this for other
+/// actor types.
 fn type_registry() -> TypeRegistry {
     let mut registry = TypeRegistry::from_auto();
     registry.register(
@@ -594,7 +657,7 @@ impl PyEndpoint {
             Target::Python(ep) => {
                 let ep = ep.clone();
                 into_awaitable(py, async move {
-                    match ep.call(method, payload).await {
+                    match ep.send_async(Call { method, payload }).await {
                         Ok(Ok(bytes)) => Ok(ReplyPayload(bytes)),
                         Ok(Err(msg)) => Err(MurmerError::new_err(msg)),
                         Err(e) => Err(send_error(e)),
@@ -620,6 +683,7 @@ async fn call_rust(ep: UntypedEndpoint, method: &str, args: Vec<u8>) -> PyResult
                 ep.actor_type()
             )));
         }
+        Err(CallError::Raised(error)) => return Err(MurmerError::new_err(error)),
         Err(CallError::Send(e)) => return Err(send_error(e)),
     };
     Ok(ReplyPayload([&[tag], &body[..]].concat()))
