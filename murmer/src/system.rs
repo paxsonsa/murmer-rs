@@ -32,6 +32,7 @@ use crate::cluster::ClusterSystem;
 use crate::cluster::config::ClusterConfig;
 use crate::cluster::error::ClusterError;
 use crate::cluster::sync::{SpawnRegistry, TypeRegistry};
+use crate::group::Group;
 use crate::lifecycle::{ActorFactory, RestartConfig, RestartPolicy};
 use crate::listing::{Listing, ReceptionKey};
 use crate::ready::ReadyHandle;
@@ -392,6 +393,13 @@ impl System {
     /// ```
     pub fn listing<A: Actor + 'static>(&self, key: ReceptionKey<A>) -> Listing<A> {
         self.receptionist().listing(key)
+    }
+
+    /// Follow a group whose members can be of any type, or in any language.
+    ///
+    /// See [`Receptionist::group`].
+    pub fn group<E: From<UntypedEndpoint>>(&self, name: &str) -> Group<E> {
+        self.receptionist().group(name)
     }
 
     /// Subscribe to lifecycle events (registrations and deregistrations).

@@ -51,7 +51,7 @@ use murmer::cluster::config::{ClusterConfig, Discovery};
 use murmer::cluster::sync::{SpawnRegistry, TypeRegistry};
 use murmer::prelude::*;
 use murmer::untyped::{self, EncodeResult};
-use murmer::{CallError, UntypedEndpoint};
+use murmer::{CallError, Group, UntypedEndpoint};
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyValueError};
 use pyo3::prelude::*;
@@ -248,10 +248,13 @@ pub struct PyActor;
 pub struct PyActorState {
     /// The Python-side host object. It must expose
     /// `_murmer_dispatch(method: str, payload: bytes)` returning either `bytes`
-    /// (sync handler) or an awaitable resolving to `bytes` (async handler), and
-    /// `_murmer_stopped()`.
+    /// (sync handler) or an awaitable resolving to `bytes` (async handler),
+    /// `_murmer_terminated(label: str)` returning the same but with no bytes in it,
+    /// and `_murmer_stopped()`.
     host: Arc<Py<PyAny>>,
     event_loop: EventLoop,
+    /// Set once this actor watches another one.
+    me: Option<Endpoint<PyActor>>,
 }
 
 /// The supervisor drops the state once the actor has handled its last message,
@@ -270,6 +273,15 @@ impl Drop for PyActorState {
 
 impl Actor for PyActor {
     type State = PyActorState;
+
+    /// This can't wait for Python, so it puts the news in the mailbox. That way it
+    /// also gets its turn like any other message.
+    fn on_actor_terminated(&mut self, state: &mut PyActorState, terminated: &ActorTerminated) {
+        let (me, label) = (state.me.clone(), terminated.label.clone());
+        if let Some(me) = me {
+            RUNTIME.spawn(async move { me.send_async(Terminated { label }).await });
+        }
+    }
 }
 
 /// A call from another Python actor or program.
@@ -291,6 +303,51 @@ impl AsyncHandler<Call> for PyActor {
     }
 }
 
+// The next two have to be `RemoteMessage`s to go through an `Endpoint`, but
+// `dispatch_remote` doesn't take them, so no other node can send them.
+
+/// `ctx.watch(label)` in Python.
+#[derive(Debug, Clone, Serialize, Deserialize, Message)]
+#[message(result = (), remote = "PyActor::watch")]
+struct Watch {
+    label: String,
+}
+
+impl AsyncHandler<Watch> for PyActor {
+    async fn handle(
+        &mut self,
+        ctx: &ActorContext<Self>,
+        state: &mut PyActorState,
+        Watch { label }: Watch,
+    ) {
+        state.me.get_or_insert_with(|| ctx.endpoint());
+        ctx.watch(&label);
+    }
+}
+
+/// An actor that this one watches has stopped.
+#[derive(Debug, Clone, Serialize, Deserialize, Message)]
+#[message(result = (), remote = "PyActor::terminated")]
+struct Terminated {
+    label: String,
+}
+
+impl AsyncHandler<Terminated> for PyActor {
+    async fn handle(
+        &mut self,
+        ctx: &ActorContext<Self>,
+        state: &mut PyActorState,
+        Terminated { label }: Terminated,
+    ) {
+        let told = run_host(state, move |host| {
+            host.call_method1("_murmer_terminated", (label,))
+        });
+        if let Err(e) = told.await {
+            tracing::warn!("{:?} couldn't handle a termination: {e}", ctx.label());
+        }
+    }
+}
+
 /// `#[handlers]` can't write this one, because it doesn't know the names of the
 /// Python handlers.
 impl RemoteDispatch for PyActor {
@@ -302,7 +359,7 @@ impl RemoteDispatch for PyActor {
         payload: &'a [u8],
     ) -> Result<Vec<u8>, DispatchError> {
         if message_type == Call::TYPE_ID {
-            let call = untyped::decode(message_type, payload)?;
+            let call: Call = untyped::decode(message_type, payload)?;
             let reply = self.handle(ctx, state, call).await;
             return untyped::Returned(&reply).encode(message_type);
         }
@@ -354,17 +411,26 @@ struct ErrorRecord {
     traceback: String,
 }
 
-async fn invoke(state: &PyActorState, call: Call) -> ReplyBytes {
-    let Call { method, payload } = call;
+async fn invoke(state: &PyActorState, Call { method, payload }: Call) -> ReplyBytes {
+    run_host(state, move |host| {
+        let payload = PyBytes::new(host.py(), &payload);
+        host.call_method1("_murmer_dispatch", (method, payload))
+    })
+    .await
+}
+
+/// Run `f` with the host object. If that gives a coroutine, wait for its result.
+async fn run_host(
+    state: &PyActorState,
+    f: impl for<'py> FnOnce(&Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> + Send + 'static,
+) -> ReplyBytes {
     let (host, event_loop) = (state.host.clone(), state.event_loop.clone());
     let (reply, replied) = oneshot::channel();
     // `Some` if a regular handler ran to completion. `None` if an async handler
     // is now running on the loop and will answer through `reply`.
     let done = with_python(move |py| {
         let dispatch = || -> PyResult<Option<Vec<u8>>> {
-            let out = host
-                .bind(py)
-                .call_method1("_murmer_dispatch", (method, PyBytes::new(py, &payload)))?;
+            let out = f(host.bind(py))?;
             if let Ok(bytes) = out.cast::<PyBytes>() {
                 return Ok(Some(bytes.as_bytes().to_vec()));
             }
@@ -530,6 +596,7 @@ impl PySystem {
         let state = PyActorState {
             host: Arc::new(host),
             event_loop: self.event_loop.clone(),
+            me: None,
         };
         let _rt = RUNTIME.enter();
         let ep = match visibility {
@@ -547,15 +614,39 @@ impl PySystem {
 
     /// Look up an actor by label, local or remote. `None` if not known here.
     fn lookup(&self, label: &str) -> Option<PyEndpoint> {
-        // Ask what the actor is before asking for a Python one. The other way
-        // round, a Python actor that registers in between looks like a Rust one.
-        let any = self.system.lookup_untyped(label)?;
-        let target = if any.actor_type() == std::any::type_name::<PyActor>() {
-            Target::Python(self.system.lookup::<PyActor>(label)?)
-        } else {
-            Target::Rust(any)
-        };
-        Some(PyEndpoint(target))
+        PyEndpoint::to(self.system.lookup_untyped(label)?, &self.system)
+    }
+
+    /// Put an actor on this node in a group.
+    fn check_in(&self, label: &str, group: &str) -> PyResult<()> {
+        if self
+            .system
+            .receptionist()
+            .get_dispatch_sender(label)
+            .is_none()
+        {
+            let error = format!("no actor {label:?} on this node");
+            return Err(MurmerError::new_err(error));
+        }
+        let key = ReceptionKey::<PyActor>::new(group);
+        self.system.check_in(label, key);
+        Ok(())
+    }
+
+    /// Follow a group.
+    fn group(&self, name: &str) -> PyGroup {
+        PyGroup {
+            group: self.system.group(name),
+            system: self.system.clone(),
+        }
+    }
+
+    /// Have `watcher`, an actor on this node, hear about it when `label` stops.
+    fn watch(&self, watcher: &str, label: String) {
+        // If the watcher has stopped, there's nobody left to tell.
+        if let Some(watcher) = self.system.lookup::<PyActor>(watcher) {
+            RUNTIME.spawn(async move { watcher.send_async(Watch { label }).await });
+        }
     }
 
     /// Stop a local actor by label.
@@ -605,6 +696,38 @@ impl PySystem {
 }
 
 // =============================================================================
+// Group
+// =============================================================================
+
+/// The actors in a group. Each one comes with its label.
+#[pyclass(name = "Group", module = "murmer._murmer", frozen)]
+pub struct PyGroup {
+    group: Group,
+    system: Arc<System>,
+}
+
+#[pymethods]
+impl PyGroup {
+    /// The next member, or `None` if the group is empty.
+    fn pick(&self) -> Option<(String, PyEndpoint)> {
+        // A member can stop between the pick and the lookup in `labeled`.
+        (0..self.group.len()).find_map(|_| self.labeled(self.group.pick()?))
+    }
+
+    fn members(&self) -> Vec<(String, PyEndpoint)> {
+        let members = self.group.members().into_iter();
+        members.filter_map(|member| self.labeled(member)).collect()
+    }
+}
+
+impl PyGroup {
+    fn labeled(&self, member: UntypedEndpoint) -> Option<(String, PyEndpoint)> {
+        let label = member.label().to_string();
+        Some((label, PyEndpoint::to(member, &self.system)?))
+    }
+}
+
+// =============================================================================
 // Endpoint
 // =============================================================================
 
@@ -633,6 +756,21 @@ pub struct PyEndpoint(Target);
 enum Target {
     Python(Endpoint<PyActor>),
     Rust(UntypedEndpoint),
+}
+
+impl PyEndpoint {
+    /// `None` if `any` is a Python actor that has stopped in the meantime.
+    fn to(any: UntypedEndpoint, system: &System) -> Option<Self> {
+        // Decide by the type and not by whether the lookup works. Otherwise a Python
+        // actor that has stopped would look like a Rust one.
+        Some(Self(
+            if any.actor_type() == std::any::type_name::<PyActor>() {
+                Target::Python(system.lookup(any.label())?)
+            } else {
+                Target::Rust(any)
+            },
+        ))
+    }
 }
 
 #[pymethods]
@@ -719,6 +857,7 @@ fn init_logging(filter: &str) -> PyResult<()> {
 fn _murmer(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(init_logging, m)?)?;
     m.add_class::<PySystem>()?;
+    m.add_class::<PyGroup>()?;
     m.add_class::<PyEndpoint>()?;
     m.add_function(wrap_pyfunction!(msgpack::pack, m)?)?;
     m.add_function(wrap_pyfunction!(msgpack::unpack, m)?)?;

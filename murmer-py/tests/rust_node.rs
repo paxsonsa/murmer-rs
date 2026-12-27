@@ -121,6 +121,28 @@ impl Relay {
         model.echo(&values).await.map_err(|e| e.to_string())
     }
 
+    /// Waits until the group has `count` members and calls each of them.
+    #[handler]
+    async fn echo_from_each(
+        &mut self,
+        ctx: &ActorContext<Self>,
+        _state: &mut (),
+        group: String,
+        count: usize,
+        values: Values,
+    ) -> Result<Vec<Values>, String> {
+        let models = ctx.receptionist().group::<Model>(&group);
+        while models.len() < count {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut echoes = Vec::new();
+        for _ in 0..count {
+            let model = models.pick().ok_or("the group is empty")?;
+            echoes.push(model.echo(&values).await.map_err(|e| e.to_string())?);
+        }
+        Ok(echoes)
+    }
+
     /// Calls one of the others and returns the result as text.
     #[handler]
     async fn call(
@@ -169,6 +191,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     system.start("subject", Subject, ());
     system.start("doomed", Subject, ());
     system.start("relay", Relay, ());
+    system.check_in("subject", ReceptionKey::<Subject>::new("models"));
 
     let (id, addr) = (system.endpoint_id(), system.local_addr());
     println!("seed: {}@{}", id.unwrap(), addr.unwrap());
