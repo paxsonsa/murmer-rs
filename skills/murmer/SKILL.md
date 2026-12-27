@@ -223,6 +223,49 @@ if __name__ == "__main__":  # the new process imports this file, so this line is
 
 Don't do that for actors that are quick or mostly wait. Each process costs about 16 MB, and calls to it take longer.
 
+To share work between actors, put them in a group. To find out when an actor stops, watch it. murmer never restarts a Python actor, so that's also how you replace one that died. Both need a murmer version newer than 0.6.0.
+
+```python
+import asyncio
+
+import murmer
+
+
+class Worker(murmer.Actor):
+    @murmer.handler
+    def double(self, n: int) -> int:
+        return 2 * n
+
+
+class Supervisor(murmer.Actor):
+    @murmer.handler
+    def start_worker(self, label: str) -> None:
+        self.ctx.system.start(label, Worker())
+        self.ctx.system.check_in(label, "workers")
+        self.ctx.watch(label)
+
+    def on_actor_terminated(self, label: str) -> None:  # called once, after the worker stops
+        self.start_worker(label)
+
+
+async def main():
+    async with murmer.System.local() as system:
+        supervisor = system.start("supervisor", Supervisor())
+        for n in range(3):
+            await supervisor.start_worker(f"worker/{n}")
+
+        workers = system.group("workers")  # create it once and keep it
+        jobs = (workers.pick().double(n) for n in range(6))  # members take turns
+        assert await asyncio.gather(*jobs) == [0, 2, 4, 6, 8, 10]
+        assert len(workers.members) == 3
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+Never `pick` from a group inside one of its own members. It can pick itself and then it waits forever. A group covers the whole cluster and can have Rust actors in it too. After joining a cluster, use `await workers.wait_for(3)` to wait for members on other nodes. In Rust, `system.group::<Embedder>("embedders").pick()` does the same with a `#[murmer::remote]` trait.
+
 ## More than one node
 
 Nodes need the same cookie, which is the cluster's shared secret. Read it from the environment and never write it into the code. A new node joins through the address of a running one, which looks like `<endpoint id>@<host:port>`.
@@ -323,7 +366,7 @@ Call `system.shutdown().await` before the program ends, so the other nodes hear 
 
 Don't try to build these around it without asking the user:
 
-- Restart policies, watches, routers and edge clients in Python. They only exist in Rust.
+- Restart policies and edge clients in Python. They only exist in Rust.
 - Saving an actor's state. It's gone when the actor stops, so write it to a file or a database yourself.
 
 ## More detail

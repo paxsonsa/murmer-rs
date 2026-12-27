@@ -300,8 +300,8 @@ impl<A: Actor> WatchedListing<A> {
 
 /// Type-erased watched listing sender. Supports both add and remove events.
 pub(crate) trait ErasedWatchedListingSender: Send + Sync {
-    fn key_id(&self) -> &str;
-    fn actor_type_id(&self) -> TypeId;
+    /// Whether this subscriber follows actors of this type in this group.
+    fn wants(&self, key_id: &str, type_id: TypeId) -> bool;
     /// Send an Added event from a registry entry.
     fn try_send_added(&self, entry: &ActorEntry) -> bool;
     /// Send a Removed event for the given label.
@@ -315,12 +315,8 @@ pub(crate) struct TypedWatchedListingSender<A: Actor + 'static> {
 }
 
 impl<A: Actor + 'static> ErasedWatchedListingSender for TypedWatchedListingSender<A> {
-    fn key_id(&self) -> &str {
-        &self.key_id
-    }
-
-    fn actor_type_id(&self) -> TypeId {
-        TypeId::of::<A>()
+    fn wants(&self, key_id: &str, type_id: TypeId) -> bool {
+        key_id == self.key_id && type_id == TypeId::of::<A>()
     }
 
     fn is_closed(&self) -> bool {

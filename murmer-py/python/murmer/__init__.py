@@ -30,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 import pickle
 import traceback
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Protocol
@@ -46,6 +47,7 @@ __all__ = [
     "Codec",
     "Context",
     "Endpoint",
+    "Group",
     "HandlerError",
     "JsonCodec",
     "MurmerError",
@@ -65,6 +67,8 @@ _ERR = b"\x01"
 _WRONG_ARGUMENTS = b"\x02"
 _UNKNOWN_HANDLER = "murmer.UnknownHandler"
 _UNAVAILABLE = "murmer.ActorUnavailable"
+
+_log = logging.getLogger("murmer")
 
 
 # =============================================================================
@@ -165,11 +169,12 @@ def handler(fn: Callable) -> Callable:
 class Context:
     """What an actor knows about where it is running."""
 
-    __slots__ = ("label", "system")
+    __slots__ = ("label", "system", "_can_watch")
 
     def __init__(self, label: str, system: "System") -> None:
         self.label = label
         self.system = system
+        self._can_watch = False
 
     @property
     def node_id(self) -> str:
@@ -179,9 +184,24 @@ class Context:
         """Ask this actor to stop after the current message."""
         self.system.stop(self.label)
 
+    def watch(self, label: str) -> None:
+        """Call this actor's ``on_actor_terminated(label)`` once ``label`` stops.
+
+        ``label`` can be on any node, and it also counts as stopped if its node is
+        gone. If there's no such actor, the call comes right away. It comes once,
+        so watch again if you start a new actor with the same label.
+        """
+        if not self._can_watch:
+            raise TypeError(f"{self.label!r} needs an on_actor_terminated method to watch actors")
+        self.system._raw.watch(self.label, label)
+
 
 class Actor:
-    """Optional base class. Subclasses get ``self.ctx`` set when started."""
+    """Optional base class. Subclasses get ``self.ctx`` set when started.
+
+    To use ``self.ctx.watch``, define ``on_actor_terminated(self, label)``. It can be
+    ``async def``. The actor runs it like a handler, so never in the middle of one.
+    """
 
     ctx: Context
 
@@ -219,9 +239,31 @@ class _Host:
             )
         if isinstance(actor, Actor):
             actor.ctx = Context(label, system)
+            actor.ctx._can_watch = callable(getattr(actor, "on_actor_terminated", None))
 
     def _murmer_stopped(self) -> None:
         """The actor has handled its last message."""
+
+    def _murmer_terminated(self, label: str):
+        """An actor that this one watches has stopped. Nobody gets the reply, so it's
+        empty, or a coroutine resolving to an empty one."""
+        try:
+            result = self._actor.on_actor_terminated(label)
+        except Exception:
+            return self._log_terminated(label)
+        return self._finish_terminated(result, label) if inspect.isawaitable(result) else b""
+
+    async def _finish_terminated(self, awaitable, label: str) -> bytes:
+        try:
+            await awaitable
+        except Exception:
+            return self._log_terminated(label)
+        return b""
+
+    def _log_terminated(self, label: str) -> bytes:
+        name = type(self._actor).__name__
+        _log.exception("%s.on_actor_terminated(%r) raised", name, label)
+        return b""
 
     def _murmer_dispatch(self, method: str, payload: bytes):
         """Return reply bytes, or a coroutine resolving to them."""
@@ -327,6 +369,64 @@ class Endpoint:
 
     def __repr__(self) -> str:
         return f"<murmer.Endpoint {self.label!r}>"
+
+
+# =============================================================================
+# Group
+# =============================================================================
+
+
+class Group:
+    """The actors that checked in to a group, on every node.
+
+    It keeps itself up to date, so create it once and hold on to it.
+    """
+
+    __slots__ = ("_raw", "_codec", "name")
+
+    def __init__(self, raw: _native.Group, codec: Codec, name: str) -> None:
+        self._raw = raw
+        self._codec = codec
+        self.name = name
+
+    @property
+    def members(self) -> list[Endpoint]:
+        """Everyone in the group right now, sorted by label."""
+        return [Endpoint(raw, self._codec, label) for label, raw in self._raw.members()]
+
+    def pick(self) -> Endpoint:
+        """The next member. They take turns, and the first one is random.
+
+        Raises ``ActorUnavailable`` if the group is empty.
+        """
+        picked = self._raw.pick()
+        if picked is None:
+            raise ActorUnavailable(f"no actors in group {self.name!r}")
+        label, raw = picked
+        return Endpoint(raw, self._codec, label)
+
+    async def wait_for(self, count: int = 1, timeout: float = 10.0) -> list[Endpoint]:
+        """Wait until the group has at least ``count`` members, then return them."""
+
+        def enough() -> list[Endpoint] | None:
+            members = self.members
+            return members if len(members) >= count else None
+
+        return await _wait_until(enough, timeout, f"fewer than {count} in group {self.name!r}")
+
+    def __repr__(self) -> str:
+        return f"<murmer.Group {self.name!r}>"
+
+
+async def _wait_until(find: Callable[[], Any], timeout: float, problem: str) -> Any:
+    """Return the first result of ``find`` that isn't ``None``."""
+    now = asyncio.get_running_loop().time
+    deadline = now() + timeout
+    while (found := find()) is None:
+        if now() >= deadline:
+            raise TimeoutError(f"{problem} after {timeout}s")
+        await asyncio.sleep(0.02)
+    return found
 
 
 # =============================================================================
@@ -445,14 +545,19 @@ class System:
         Registrations from other nodes take a moment to replicate, so use this
         instead of ``lookup`` right after a node joins.
         """
-        deadline = asyncio.get_running_loop().time() + timeout
-        while True:
-            endpoint = self.lookup(label)
-            if endpoint is not None:
-                return endpoint
-            if asyncio.get_running_loop().time() >= deadline:
-                raise TimeoutError(f"no actor {label!r} after {timeout}s")
-            await asyncio.sleep(0.02)
+        return await _wait_until(lambda: self.lookup(label), timeout, f"no actor {label!r}")
+
+    def check_in(self, label: str, group: str) -> None:
+        """Put an actor on this node in a group. It leaves when it stops.
+
+        An actor can be in several groups. A group can have actors from every node,
+        with different classes, and Rust actors too.
+        """
+        self._raw.check_in(label, group)
+
+    def group(self, name: str) -> Group:
+        """Follow a group, to share work between its members."""
+        return Group(self._raw.group(name), self._codec, name)
 
     def stop(self, label: str) -> None:
         """Stop a local actor."""

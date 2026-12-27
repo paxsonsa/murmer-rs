@@ -46,6 +46,7 @@ CORE=(
   endpoint.rs
   wire.rs
   listing.rs
+  group.rs
   lifecycle.rs
   oplog.rs
   router.rs

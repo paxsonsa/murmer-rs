@@ -35,7 +35,7 @@ The first argument to `start` is the actor's [label](./discovery.md). `system.lo
 
 Create the system from inside a running event loop, like `main` does here. You get a `RuntimeError` if you don't.
 
-You don't have to inherit from `murmer.Actor`. If you do, the system sets `self.ctx` when it starts the actor, and that gives you `label`, `node_id`, `system` and `stop()`.
+You don't have to inherit from `murmer.Actor`. If you do, the system sets `self.ctx` when it starts the actor, and that gives you `label`, `node_id`, `system`, `stop()` and [`watch()`](#watching-other-actors).
 
 ## Two nodes
 
@@ -145,6 +145,71 @@ Do this. Put what the other actor needs in the message, so it doesn't have to ca
 ```
 
 `examples/waiting.py` runs all four.
+
+## Groups
+
+Put actors that do the same job in a group, and share the work between them:
+
+```python
+{{#include ../../murmer-py/examples/group.py:group}}
+```
+
+That prints:
+
+```text
+resized 6 images
+resizer/0 did 3
+resizer/1 did 3
+```
+
+`check_in` puts an actor in a group. Call it on the node that runs the actor. The actor leaves when it stops.
+
+`pick` returns the next member. They take turns, and the first one is random. It doesn't look at who's busy, so if some jobs take much longer than others, [hand out a new job when a worker is done](#spreading-work-across-processes) instead. If the group is empty, `pick` raises `ActorUnavailable`.
+
+`members` is a list of everyone in the group right now. This calls all of them:
+
+```python
+counts = await asyncio.gather(*(resizer.done() for resizer in resizers.members))
+```
+
+A group covers the whole cluster. Any node can add its actors, and any node can call them. It can take 5 seconds until the other nodes hear about a new member, so wait for as many as you need:
+
+```python
+resizers = system.group("resizers")
+await resizers.wait_for(4)  # TimeoutError if there aren't 4 after 10 seconds
+```
+
+Create the group once and keep it. It stays up to date by itself.
+
+If the member you picked dies during the call, the call fails. murmer doesn't try another member for you.
+
+An actor can pick itself if it's in the group. Then it [waits forever](#dont-make-an-actor-wait-for-itself), so keep the actor that hands out the work out of the group.
+
+### Python and Rust actors in one group
+
+A group can have actors with different classes, and [Rust actors](#calling-a-rust-actor) too. murmer doesn't check that they all have the handler you call.
+
+Pass arguments that work for both languages. Rust wants them all by position or all by name. The Python members get them through your [codec](#what-you-can-send), so with the default one you can only use JSON types.
+
+Rust can call the members of a group like this too. See [groups with different types](./discovery.md#groups-with-different-types).
+
+## Watching other actors
+
+An actor can find out when another one stops. This supervisor starts a new worker when the old one dies:
+
+```python
+{{#include ../../murmer-py/examples/watching.py:supervisor}}
+```
+
+The rest of the program finds the current worker through the group. `examples/watching.py` has all of it.
+
+Call `self.ctx.watch(label)` for an actor on any node. When that actor stops, murmer calls your `on_actor_terminated` method with its label. It waits its turn like any other message, so it never runs in the middle of a handler.
+
+You get one call for each `watch`. If there's no actor with that label, the call comes right away. That way you can't miss an actor that died just before you started to watch it.
+
+If the actor's node goes away, that counts as stopped too. News from another node can take 5 seconds.
+
+Nobody is waiting for a reply from `on_actor_terminated`, so if it raises, the exception goes to Python's `logging`.
 
 ## Calling a Rust actor
 
@@ -315,9 +380,7 @@ Each worker gets a chunk of numbers, and another one when it finishes:
 
 On my Mac, counting the primes below 2,000,000 takes 7.9 seconds with one worker and 2.2 seconds with four.
 
-You decide which worker gets which job. Rust has a [router](./discovery.md#routing) that can do that for you, but you can't use it from Python yet.
-
-`run_pool` only needs endpoints. If one machine isn't enough, start workers on other nodes and get their endpoints with `wait_for`.
+`run_pool` only needs endpoints. If one machine isn't enough, start workers on other nodes, put them all in a [group](#groups), and pass `group.members` to `run_pool`.
 
 ## Errors
 
@@ -325,7 +388,7 @@ You decide which worker gets which job. Rust has a [router](./discovery.md#routi
 |---|---|
 | `murmer.HandlerError` | The handler raised, or the constructor did in `start_process`. `type_name`, `message` and `traceback` describe the original exception as text. For a Rust actor, it [returned an `Err`](#when-a-rust-handler-fails). |
 | `murmer.UnknownHandler` | The actor has no handler with that name. |
-| `murmer.ActorUnavailable` | The actor has stopped, its own process died, or its node is gone. |
+| `murmer.ActorUnavailable` | The actor has stopped, its own process died, or its node is gone. You also get it from `pick` if the group is empty. |
 | `murmer.MurmerError` | The base class for the others. You get it directly if the connection breaks or a remote actor stops while you're calling it. |
 
 To catch every way of losing an actor, catch `HandlerError` first and then `MurmerError`:
@@ -386,6 +449,5 @@ It takes the same filters as `tracing`, so `"warn,murmer::cluster=debug"` works 
 ## What doesn't work yet
 
 - There's no edge client. A Python program has to join the cluster as a full node.
-- There are no restart policies. If a Python actor stops, it stays stopped.
-- `watch`, reception keys, listings and routers aren't available from Python.
+- There are no restart policies. If a Python actor stops, it stays stopped, unless [another actor starts a new one](#watching-other-actors).
 - `lookup` doesn't check types. It returns whatever actor has that label.

@@ -170,6 +170,7 @@
 //! - [`receptionist`] — actor discovery and subscriptions
 //! - [`lifecycle`] — supervision, restart policies, and actor factories
 //! - [`router`] — round-robin and broadcast routing across actor pools
+//! - [`group`] — groups of actors that can have different types or languages
 //! - [`untyped`] — calling an actor by handler name, which is how Rust and Python call each other
 
 // Allow proc-macro-generated code (e.g. `#[handlers]`) to reference `murmer::`
@@ -182,6 +183,7 @@ pub mod app;
 pub mod client;
 pub mod cluster;
 pub mod endpoint;
+pub mod group;
 #[allow(dead_code)]
 pub(crate) mod instrument;
 pub mod lifecycle;
@@ -289,6 +291,7 @@ pub use client::{ClientOptions, MurmerClient};
 #[cfg(feature = "sim")]
 pub use cluster::net::sim_cluster::{DrainedEvents, SimCluster, SimClusterBuilder};
 pub use endpoint::Endpoint;
+pub use group::Group;
 pub use lifecycle::{
     ActorFactory, ActorTerminated, BackoffConfig, RestartConfig, RestartPolicy, TerminateHook,
     TerminationReason,

@@ -144,6 +144,10 @@ impl UntypedEndpoint {
         }
     }
 
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
     /// The name of the actor's type, as the node that hosts it sees it.
     pub fn actor_type(&self) -> &str {
         &self.actor_type

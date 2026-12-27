@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::actor::{Actor, ActorContext, RemoteDispatch};
 use crate::endpoint::Endpoint;
+use crate::group::{Group, GroupSink};
 use crate::instrument;
 use crate::lifecycle::{
     ActorFactory, ActorTerminated, RestartConfig, RestartPolicy, SystemSignal, TerminateHook,
@@ -196,6 +197,22 @@ impl ActorEntry {
             EntryLocation::Local { dispatch_tx, .. } => Some(dispatch_tx.clone()),
             EntryLocation::Remote { .. } => None,
         }
+    }
+
+    pub(crate) fn untyped_endpoint(&self) -> UntypedEndpoint {
+        let route = match &self.location {
+            EntryLocation::Local { dispatch_tx, .. } => Route::Local {
+                dispatch_tx: dispatch_tx.clone(),
+            },
+            EntryLocation::Remote {
+                wire_tx,
+                response_registry,
+            } => Route::Remote {
+                wire_tx: wire_tx.clone(),
+                response_registry: response_registry.clone(),
+            },
+        };
+        UntypedEndpoint::new(self.label.clone(), self.actor_type_name.clone(), route)
     }
 }
 
@@ -1179,9 +1196,7 @@ impl Receptionist {
                 watched_subs.retain(|sub| !sub.is_closed());
                 for sub in watched_subs.iter() {
                     // Only notify if the entry had a matching key
-                    if sub.actor_type_id() == entry.type_id
-                        && entry.keys.iter().any(|k| k.id == sub.key_id())
-                    {
+                    if entry.keys.iter().any(|k| sub.wants(&k.id, k.type_id)) {
                         sub.try_send_removed(label);
                     }
                 }
@@ -1329,24 +1344,7 @@ impl Receptionist {
     pub fn lookup_untyped(&self, label: &str) -> Option<UntypedEndpoint> {
         instrument::receptionist_lookup();
         let entries = self.inner.entries.lock().unwrap();
-        let entry = entries.get(label)?;
-        let route = match &entry.location {
-            EntryLocation::Local { dispatch_tx, .. } => Route::Local {
-                dispatch_tx: dispatch_tx.clone(),
-            },
-            EntryLocation::Remote {
-                wire_tx,
-                response_registry,
-            } => Route::Remote {
-                wire_tx: wire_tx.clone(),
-                response_registry: response_registry.clone(),
-            },
-        };
-        Some(UntypedEndpoint::new(
-            entry.label.clone(),
-            entry.actor_type_name.clone(),
-            route,
-        ))
+        entries.get(label).map(ActorEntry::untyped_endpoint)
     }
 
     /// Look up an actor by label and treat it as the one that a
@@ -1555,7 +1553,7 @@ impl Receptionist {
         let mut watched_subs = self.inner.watched_listing_subscribers.lock().unwrap();
         watched_subs.retain(|sub| !sub.is_closed());
         for sub in watched_subs.iter() {
-            if sub.key_id() == key_id && sub.actor_type_id() == entry.type_id {
+            if sub.wants(key_id, entry.type_id) {
                 sub.try_send_added(entry);
             }
         }
@@ -1654,6 +1652,43 @@ impl Receptionist {
         watched_subs.retain(|sub| !sub.is_closed());
 
         WatchedListing::new(rx)
+    }
+
+    /// Follow a group whose members can be of any type, or in any language.
+    ///
+    /// A [`listing`](Self::listing) only has the actors of one type. This has every
+    /// actor that checked in with a [`ReceptionKey`] of that name, whatever type
+    /// the key was for. See [`group`](crate::group).
+    ///
+    /// # Examples
+    ///
+    /// ```rust,ignore
+    /// #[murmer::remote]
+    /// trait Embedder {
+    ///     fn embed(text: &str) -> Vec<f32>;
+    /// }
+    ///
+    /// let embedders = receptionist.group::<Embedder>("embedders");
+    /// if let Some(embedder) = embedders.pick() {
+    ///     let vector = embedder.embed("hello").await?;
+    /// }
+    /// ```
+    pub fn group<E: From<UntypedEndpoint>>(&self, name: &str) -> Group<E> {
+        let members = Arc::default();
+        let sink = GroupSink::new(name, &members);
+
+        // Same lock order as `watched_listing`, and for the same reason.
+        let entries = self.inner.entries.lock().unwrap();
+        let mut watched_subs = self.inner.watched_listing_subscribers.lock().unwrap();
+        for entry in entries.values() {
+            if entry.keys.iter().any(|k| sink.wants(&k.id, k.type_id)) {
+                sink.try_send_added(entry);
+            }
+        }
+        watched_subs.retain(|sub| !sub.is_closed());
+        watched_subs.push(Box::new(sink));
+
+        Group::new(members, self.inner.runtime.rng_u64())
     }
 
     // =========================================================================

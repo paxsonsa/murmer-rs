@@ -11,6 +11,7 @@ EXAMPLES = Path(__file__).parent.parent / "examples"
 # What each example prints. A new example needs an entry here.
 OUTPUT = {
     "counter.py": ["5", "6"],
+    "group.py": ["resized 6 images", "resizer/0 did 3", "resizer/1 did 3"],
     "greeter.py": ["hello ada, you are visitor 1", "hello grace, you are visitor 2"],
     "waiting.py": [
         "don't call yourself: still waiting after 1 second",
@@ -18,6 +19,7 @@ OUTPUT = {
         "don't wait on each other: still waiting after 1 second",
         "do: reserved lamp",
     ],
+    "watching.py": ["worker/1 is gone, starting another one", "worker/2 says hi"],
     "worker_pool.py": ["primes below 200000: 17984"],
 }
 # These need another program running, so they have a test of their own.
