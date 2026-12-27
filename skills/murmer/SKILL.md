@@ -223,7 +223,7 @@ if __name__ == "__main__":  # the new process imports this file, so this line is
 
 Don't do that for actors that are quick or mostly wait. Each process costs about 16 MB, and calls to it take longer.
 
-To share work between actors, put them in a group. To find out when an actor stops, watch it. murmer never restarts a Python actor, so that's also how you replace one that died. Both need a murmer version newer than 0.6.0.
+To share work between actors, put them in a group. To find out when an actor stops, watch it. murmer never restarts a Python actor, so that's also how you replace one that died. Both need murmer 0.6.0 or newer.
 
 ```python
 import asyncio

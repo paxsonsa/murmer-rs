@@ -4,7 +4,7 @@ Notes for v0.4.1 and earlier are on the [releases page](https://github.com/paxso
 
 ## 0.6.0
 
-Rust and Python actors can now call each other.
+Rust and Python actors can now call each other. Python also gets groups, and its actors can watch other actors.
 
 ### Upgrading
 
