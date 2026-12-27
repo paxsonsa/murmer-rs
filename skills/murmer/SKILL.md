@@ -19,7 +19,7 @@ An actor is an object with its own state that handles one message at a time. You
 
 ```toml
 [dependencies]
-murmer = "0.5"
+murmer = "0.6"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 ```
@@ -174,9 +174,9 @@ Rules for handlers:
 - Arguments and return values have to be JSON types unless you pass a different `codec`. A tuple arrives as a list. Every node needs the same codec.
 - Inside an actor, get to other actors through `self.ctx.system`. Your class has to inherit from `murmer.Actor` for that.
 
-To call a Rust actor, use its label and the Rust handler's name, like `await system.lookup("inventory").take("mug", 1)`. Pass the arguments all by position or all by name, not a mix. If the handler returns an `Err`, you get `murmer.HandlerError`, and its `error` attribute has the value from the `Err`. This needs a murmer version newer than 0.5.3 on both nodes.
+To call a Rust actor, use its label and the Rust handler's name, like `await system.lookup("inventory").take("mug", 1)`. Pass the arguments all by position or all by name, not a mix. If the handler returns an `Err`, you get `murmer.HandlerError`, and its `error` attribute has the value from the `Err`. This needs murmer 0.6.0 or newer on both nodes.
 
-To call a Python actor from Rust, describe its handlers with a trait. Leave out `self`, and give the parameters the same names as in Python. This also needs a version newer than 0.5.3 on both nodes.
+To call a Python actor from Rust, describe its handlers with a trait. Leave out `self`, and give the parameters the same names as in Python. This also needs 0.6.0 or newer on both nodes.
 
 ```rust
 use murmer::prelude::*;
