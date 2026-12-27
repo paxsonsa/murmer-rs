@@ -243,7 +243,7 @@ cargo run --example inventory
 uv run python examples/call_rust.py <seed address>
 ```
 
-The node with the Rust actor needs a murmer version newer than 0.5.3. On an older one, every call raises `UnknownHandler`.
+The node with the Rust actor needs murmer 0.6.0 or newer. On an older one, every call raises `UnknownHandler`.
 
 ### Arguments
 
@@ -296,7 +296,7 @@ The arguments go to Python by name. The names have to be the same as in the Pyth
 
 Rust can't check the trait against the Python class. If a name or a type is wrong, you find out when the call returns an error.
 
-Both nodes need a murmer version newer than 0.5.3.
+Both nodes need murmer 0.6.0 or newer.
 
 ### When a Python handler raises
 

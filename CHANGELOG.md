@@ -2,7 +2,14 @@
 
 Notes for v0.4.1 and earlier are on the [releases page](https://github.com/paxsonsa/murmer-rs/releases).
 
-## Unreleased
+## 0.6.0
+
+Rust and Python actors can now call each other. Python also gets groups, and its actors can watch other actors.
+
+### Upgrading
+
+- Change `murmer = "0.5"` to `murmer = "0.6"` in your `Cargo.toml`. I didn't remove anything from the API.
+- You can upgrade from 0.5.3 one node at a time. Calls between Rust and Python only work once both nodes are on 0.6.0.
 
 ### Added
 
@@ -16,6 +23,7 @@ Notes for v0.4.1 and earlier are on the [releases page](https://github.com/paxso
 ### Changed
 
 - Nodes used to ignore other nodes' actors if they didn't have the type. Now `has_entry` is true for those and you can `watch` them. `lookup` still only returns the type you ask for. ([#92](https://github.com/paxsonsa/murmer-rs/pull/92))
+- `murmer` now needs the exact same version of `murmer-macros`. Before, updating only one of the two could leave you with code that didn't compile.
 
 ## 0.5.3
 
