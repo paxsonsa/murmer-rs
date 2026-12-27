@@ -10,7 +10,7 @@ An actor is an object with its own state that handles one message at a time. You
 
 ## Before you write code
 
-1. Pick the language the project already uses. If you need both, Python can call Rust actors, but Rust can't call Python ones.
+1. Pick the language the project already uses. Rust and Python actors can call each other, so a project can use both.
 2. Start with `System::local()` or `System.local()`. There's no networking to set up, and the actors don't change when you move to a cluster.
 3. Only use a cluster if the user needs more than one machine or process.
 4. Check which version of murmer is installed. If this file and the installed version disagree, go by the installed version and tell the user.
@@ -176,6 +176,24 @@ Rules for handlers:
 
 To call a Rust actor, use its label and the Rust handler's name, like `await system.lookup("inventory").take("mug", 1)`. Pass the arguments all by position or all by name, not a mix. If the handler returns an `Err`, you get `murmer.HandlerError`, and its `error` attribute has the value from the `Err`. This needs a murmer version newer than 0.5.3 on both nodes.
 
+To call a Python actor from Rust, describe its handlers with a trait. Leave out `self`, and give the parameters the same names as in Python. This also needs a version newer than 0.5.3 on both nodes.
+
+```rust
+use murmer::prelude::*;
+
+#[murmer::remote]
+trait Embedder {
+    fn embed(text: &str) -> Vec<f32>;
+}
+
+async fn embed(system: &System) -> Result<Vec<f32>, SendError> {
+    let embedder = system.lookup_as::<Embedder>("embedder").expect("not known here yet");
+    embedder.embed("hello").await
+}
+```
+
+If the Python handler raises, the call returns `SendError::RemoteError` with the exception's type and message.
+
 If a handler raises, the caller gets `murmer.HandlerError` and the actor keeps running. If the actor is gone, the caller gets `murmer.ActorUnavailable`. Both are kinds of `murmer.MurmerError`.
 
 If an actor does heavy work in Python code, give it its own process. Python runs one thread of Python code at a time, so in the same process it slows everything else down, even as a plain `def`, and several actors won't finish any sooner than one. This needs murmer 0.5.2 or newer. If you're stuck on an older one, run the actor in a separate program that joins the cluster.
@@ -290,7 +308,7 @@ Call `system.shutdown().await` before the program ends, so the other nodes hear 
 - **Every node needs its own key file.** The default is `./murmer-node.key`, so two nodes started in the same folder look like one node and the cluster breaks. Add `*.key` to `.gitignore`, because anyone who has the file can pretend to be that node.
 - To reach a node from another machine, listen on `0.0.0.0:<port>` and set `advertise` to the address the others should use. `127.0.0.1` only works on one machine.
 - An actor you start on a node that has already joined can take 5 seconds to show up on the others. Wait for it. Don't treat the first empty `lookup` as an error.
-- In Rust, every node that calls an actor has to have that actor's type compiled in.
+- In Rust, `lookup` only finds an actor if your program has that actor's type compiled in. For any other actor, use a `#[murmer::remote]` trait and `lookup_as`.
 
 ## Mistakes to avoid
 
@@ -305,7 +323,6 @@ Call `system.shutdown().await` before the program ends, so the other nodes hear 
 
 Don't try to build these around it without asking the user:
 
-- Rust actors calling Python ones.
 - Restart policies, watches, routers and edge clients in Python. They only exist in Rust.
 - Saving an actor's state. It's gone when the actor stops, so write it to a file or a database yourself.
 

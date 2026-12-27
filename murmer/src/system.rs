@@ -335,6 +335,14 @@ impl System {
         self.receptionist().lookup_untyped(label)
     }
 
+    /// Look up an actor by label and treat it as the one that a
+    /// [`#[murmer::remote]`](crate::remote) trait describes.
+    ///
+    /// See [`Receptionist::lookup_as`].
+    pub fn lookup_as<E: From<UntypedEndpoint>>(&self, label: &str) -> Option<E> {
+        self.receptionist().lookup_as(label)
+    }
+
     /// Convenience: declare (or idempotently re-assert) a cluster singleton via
     /// the local Coordinator and return the granted ownership.
     ///

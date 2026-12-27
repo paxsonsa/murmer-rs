@@ -157,6 +157,33 @@ impl MyActor {
 
 Here `Increment` must already exist and implement `Message`. The extension trait method will take the message as a parameter: `endpoint.increment(msg)`.
 
+## `#[murmer::remote]`
+
+Describes an actor whose type your program doesn't have, like one written in Python. You write a trait, and the macro turns it into a type with that name:
+
+```rust,ignore
+#[murmer::remote]
+trait Embedder {
+    fn embed(text: &str) -> Vec<f32>;
+}
+
+// The macro replaces the trait with this:
+#[derive(Clone)]
+struct Embedder(murmer::UntypedEndpoint);
+
+impl Embedder {
+    pub async fn embed(&self, text: &str) -> Result<Vec<f32>, SendError> {
+        // Calls the handler named "embed" with {"text": text}
+    }
+}
+```
+
+Get one from `system.lookup_as::<Embedder>("embedder")`. [Calling an actor without its type](./discovery.md#calling-an-actor-without-its-type) covers when to use it.
+
+- Leave out `self`, `async` and the function bodies.
+- Parameters can be anything that implements `Serialize`, including references. Return types need `Deserialize`.
+- If a Rust handler returns a `Result`, use that type in the trait. You get what it returned inside the outer `Result`.
+
 ## `#[derive(Message)]`
 
 Derives `Message` (and optionally `RemoteMessage`) for a struct or enum.

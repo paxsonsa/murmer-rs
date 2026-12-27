@@ -100,8 +100,8 @@ class HandlerError(MurmerError):
 class Codec(Protocol):
     """Turns handler arguments and return values into bytes.
 
-    Every Python node in a cluster has to use the same codec. Calls to Rust actors
-    don't use it. They always send MessagePack.
+    Every Python node in a cluster has to use the same codec. Calls between Python
+    and Rust don't use it. They always send MessagePack.
     """
 
     def dumps(self, obj: Any) -> bytes: ...
@@ -134,6 +134,17 @@ class PickleCodec:
 
     def loads(self, data: bytes) -> Any:
         return pickle.loads(data)
+
+
+class _RustCodec:
+    """For calls from Rust. The arguments are a dict by name, or a list in order."""
+
+    def dumps(self, obj: Any) -> bytes:
+        return _native.pack(obj)
+
+    def loads(self, data: bytes) -> tuple[list, dict]:
+        args = _native.unpack(data)
+        return ([], args) if isinstance(args, dict) else (args, {})
 
 
 # =============================================================================
@@ -214,28 +225,32 @@ class _Host:
 
     def _murmer_dispatch(self, method: str, payload: bytes):
         """Return reply bytes, or a coroutine resolving to them."""
+        codec = self._codec
+        if method.startswith("@"):
+            # A call from Rust. See `PyActor::dispatch_remote` in lib.rs.
+            method, codec = method[1:], _RustCodec()
         fn = self._handlers.get(method)
         if fn is None:
             name = type(self._actor).__name__
             return _encode_error(_UNKNOWN_HANDLER, f"{name} has no handler {method!r}")
         try:
-            args, kwargs = self._codec.loads(payload)
+            args, kwargs = codec.loads(payload)
             result = fn(*args, **kwargs)
         except Exception as exc:
             return _encode_exception(exc)
         if inspect.isawaitable(result):
-            return self._finish(result)
-        return self._encode_ok(result)
+            return self._finish(result, codec)
+        return self._encode_ok(result, codec)
 
-    async def _finish(self, awaitable) -> bytes:
+    async def _finish(self, awaitable, codec: Codec) -> bytes:
         try:
-            return self._encode_ok(await awaitable)
+            return self._encode_ok(await awaitable, codec)
         except Exception as exc:
             return _encode_exception(exc)
 
-    def _encode_ok(self, result: Any) -> bytes:
+    def _encode_ok(self, result: Any, codec: Codec) -> bytes:
         try:
-            return _OK + self._codec.dumps(result)
+            return _OK + codec.dumps(result)
         except Exception as exc:
             return _encode_exception(exc)
 

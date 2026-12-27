@@ -21,7 +21,7 @@ OUTPUT = {
     "worker_pool.py": ["primes below 200000: 17984"],
 }
 # These need another program running, so they have a test of their own.
-IN_PAIRS = {"cluster_counter.py", "call_rust.py"}
+IN_PAIRS = {"cluster_counter.py", "call_rust.py", "embedder.py"}
 
 
 def run(name, *args):
@@ -69,6 +69,28 @@ def test_call_rust():
             "mugs: 3",
             "mugs: 2",
             "couldn't take 5: only 2 left",
+        ]
+    finally:
+        server.kill()
+        server.communicate()
+
+
+def test_call_python():
+    server = subprocess.Popen(
+        [sys.executable, EXAMPLES / "embedder.py"], stdout=subprocess.PIPE, text=True
+    )
+    try:
+        seed = server.stdout.readline().removeprefix("seed: ").strip()
+        done = subprocess.run(
+            ["cargo", "run", "--locked", "--quiet", "--example", "call_python", seed],
+            cwd=EXAMPLES.parent,
+            stdout=subprocess.PIPE,
+            text=True,
+            timeout=600,
+        )
+        assert done.stdout.splitlines() == [
+            "vector: [0.0, 1.0, 0.0, 2.0, 0.0]",
+            "couldn't embed that: remote error: ValueError: nothing to embed",
         ]
     finally:
         server.kill()

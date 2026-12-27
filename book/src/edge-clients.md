@@ -100,6 +100,16 @@ Triggers an immediate pull, then waits for the actor to appear — either from t
 
 **Fast path**: if the actor is already synced, `lookup_wait` returns after one pull round-trip (typically sub-millisecond on LAN).
 
+### `lookup_as` and `lookup_as_wait`
+
+These do the same, but for an actor that you describe with a [trait](./discovery.md#calling-an-actor-without-its-type). You need them to call a Python actor:
+
+```rust,ignore
+let embedder = client
+    .lookup_as_wait::<Embedder>("embedder", Duration::from_secs(5))
+    .await?;
+```
+
 ## Usage patterns
 
 ### Pattern 1: Short-lived client (pull once)

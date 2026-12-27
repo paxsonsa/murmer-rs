@@ -1909,6 +1909,7 @@ dependencies = [
  "murmer-macros",
  "rand 0.9.5",
  "rand_chacha",
+ "rmp",
  "rmp-serde",
  "rmpv",
  "rustls",

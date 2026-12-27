@@ -2,8 +2,10 @@
 
 You can write murmer actors in Python. Each actor is a plain Python class. The networking, membership and registry underneath are the same Rust code the rest of this book describes.
 
-> **Rust actors can't call Python ones yet.** Python can [call both](#calling-a-rust-actor).
-> Read [what doesn't work yet](#what-doesnt-work-yet) before you build on this.
+Python actors can [call Rust actors](#calling-a-rust-actor), and Rust can [call Python ones](#calling-a-python-actor-from-rust).
+
+> The Python package is still early. Read [what doesn't work yet](#what-doesnt-work-yet)
+> before you build on it.
 
 ## Install it
 
@@ -192,7 +194,56 @@ When a Rust handler returns an `Err`, the call raises a `HandlerError`. Its `typ
 
 A panic is different. It stops the actor, so you get a `MurmerError`. Later calls fail too, unless the Rust side [restarts it](./supervision.md).
 
-### How values convert
+## Calling a Python actor from Rust
+
+This Python actor turns text into numbers:
+
+```python
+{{#include ../../murmer-py/examples/embedder.py:actor}}
+```
+
+In Rust, you describe it with a trait and look it up with `lookup_as`:
+
+```rust,ignore
+{{#include ../../murmer-py/examples/call_python.rs:call}}
+```
+
+That prints:
+
+```text
+vector: [0.0, 1.0, 0.0, 2.0, 0.0]
+couldn't embed that: remote error: ValueError: nothing to embed
+```
+
+To run it yourself:
+
+```sh
+cd murmer-py
+uv run python examples/embedder.py
+
+# In the other terminal, with the address the first one printed:
+cargo run --example call_python <seed address>
+```
+
+`#[murmer::remote]` turns the trait into a type named `Embedder`. Every function in it becomes an async method that returns a `Result`, like a call to any other actor. Leave out `self`, and only list the handlers you want to call.
+
+The arguments go to Python by name. The names have to be the same as in the Python method, but the order doesn't matter. If a parameter has a default in Python, you can leave it out of the trait.
+
+Rust can't check the trait against the Python class. If a name or a type is wrong, you find out when the call returns an error.
+
+Both nodes need a murmer version newer than 0.5.3.
+
+### When a Python handler raises
+
+The call returns `SendError::RemoteError` with the type and the message of the exception. The actor keeps running. The traceback goes to the Python node's log, so turn on [logs](#logs) there to see it.
+
+### Testing without Python
+
+A trait works for Rust actors too. In a test, start a small Rust actor that has the same handlers and give it the label your code looks for. `System::local()` is enough for that.
+
+## How values convert
+
+This is the same for calls in both directions:
 
 | Rust | Python |
 |---|---|
@@ -207,9 +258,9 @@ A panic is different. It stops the actor, so you get a `MurmerError`. Later call
 | Enums | The variant's name, like `"Dot"`. If it holds data, a `dict` like `{"Circle": {"radius": 2.0}}`. |
 | IP addresses, UUIDs and other types that serde writes as text | `str` |
 
-It works the same in the other direction. You can also send a tuple where Rust wants a list. Anything else, like a dataclass, raises a `TypeError` before the call is sent.
+Python can also send a tuple where Rust wants a list. Python can't send anything else, like a dataclass. As an argument it raises a `TypeError` before the call is sent. As a return value, the Rust caller gets the error.
 
-Watch out for empty byte vectors. serde can't tell an empty `Vec<u8>` from any other empty vector, so you get `[]` and not `b""`.
+Watch out for empty byte vectors. serde can't tell an empty `Vec<u8>` from any other empty vector, so Python gets `[]` and not `b""`.
 
 ## CPU-heavy work
 
@@ -310,7 +361,7 @@ You can write your own. A codec is any object with `dumps(obj) -> bytes` and `lo
 
 murmer encodes local calls too. It's slower, but a handler gets the same values whether its caller is in the same process or on another machine.
 
-Calls to Rust actors don't use the codec. [How values convert](#how-values-convert) has the rules for those.
+Calls between Python and Rust don't use the codec. [How values convert](#how-values-convert) has the rules for those.
 
 ## Keeping an actor on one node
 
@@ -320,7 +371,7 @@ Other nodes can see and call your actors by default. Pass `visibility="private"`
 system.start("node/cache", Cache(), visibility="private")
 ```
 
-There's also `"public"`, which shows an actor to [edge clients](./edge-clients.md). There's no Python edge client, so you don't need it yet.
+There's also `"public"`, which shows an actor to [edge clients](./edge-clients.md) too. Those have to be written in Rust for now.
 
 ## Logs
 
@@ -334,7 +385,6 @@ It takes the same filters as `tracing`, so `"warn,murmer::cluster=debug"` works 
 
 ## What doesn't work yet
 
-- Rust actors can't call Python ones.
 - There's no edge client. A Python program has to join the cluster as a full node.
 - There are no restart policies. If a Python actor stops, it stays stopped.
 - `watch`, reception keys, listings and routers aren't available from Python.

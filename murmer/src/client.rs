@@ -75,6 +75,7 @@ use crate::cluster::sync::{TypeRegistry, apply_remote_ops};
 use crate::cluster::transport::{Transport, peer_addr};
 use crate::endpoint::Endpoint;
 use crate::receptionist::{ActorEvent, Receptionist, ReceptionistConfig};
+use crate::untyped::UntypedEndpoint;
 
 // =============================================================================
 // ClientOptions
@@ -223,6 +224,14 @@ impl MurmerClient {
         self.receptionist.lookup(label)
     }
 
+    /// Look up a public actor by label and treat it as the one that a
+    /// [`#[murmer::remote]`](crate::remote) trait describes.
+    ///
+    /// See [`Receptionist::lookup_as`].
+    pub fn lookup_as<E: From<UntypedEndpoint>>(&self, label: &str) -> Option<E> {
+        self.receptionist.lookup_as(label)
+    }
+
     /// Wait for a public actor to become available.
     ///
     /// Subscribes to receptionist events, triggers an immediate pull, then
@@ -243,8 +252,29 @@ impl MurmerClient {
         label: &str,
         timeout: Duration,
     ) -> Result<Endpoint<A>, ClusterError> {
+        self.wait_until(label, timeout, || self.lookup(label)).await
+    }
+
+    /// Wait for a public actor to become available, like
+    /// [`lookup_wait`](Self::lookup_wait), and treat it as the one that a
+    /// [`#[murmer::remote]`](crate::remote) trait describes.
+    pub async fn lookup_as_wait<E: From<UntypedEndpoint>>(
+        &self,
+        label: &str,
+        timeout: Duration,
+    ) -> Result<E, ClusterError> {
+        self.wait_until(label, timeout, || self.lookup_as(label))
+            .await
+    }
+
+    async fn wait_until<E>(
+        &self,
+        label: &str,
+        timeout: Duration,
+        find: impl Fn() -> Option<E>,
+    ) -> Result<E, ClusterError> {
         // Fast path: already synced
-        if let Some(ep) = self.receptionist.lookup::<A>(label) {
+        if let Some(ep) = find() {
             return Ok(ep);
         }
 
@@ -282,15 +312,15 @@ impl MurmerClient {
                 result = tokio::time::timeout(remaining, events.recv()) => {
                     match result {
                         Ok(Some(ActorEvent::Registered { label: ref l, .. })) if l == label => {
-                            // This label was just registered — try the typed lookup now
-                            if let Some(ep) = self.receptionist.lookup::<A>(label) {
+                            // This label was just registered, so look again now
+                            if let Some(ep) = find() {
                                 return Ok(ep);
                             }
                             // Label registered but type doesn't match — keep waiting
                         }
                         Ok(Some(_)) => {
                             // Some other registration event — check our label anyway
-                            if let Some(ep) = self.receptionist.lookup::<A>(label) {
+                            if let Some(ep) = find() {
                                 return Ok(ep);
                             }
                         }

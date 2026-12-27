@@ -1,4 +1,4 @@
-//! Python values to MessagePack and back, for calls to Rust actors.
+//! Python values to MessagePack and back, for calls between Python and Rust.
 
 use std::fmt;
 
@@ -17,10 +17,10 @@ use crate::MurmerError;
 /// itself would overflow the stack.
 const MAX_DEPTH: usize = 128;
 
-/// Encode a tuple of positional arguments or a dict of keyword arguments.
+/// Encode a value for Rust.
 #[pyfunction]
-pub fn pack<'py>(py: Python<'py>, args: Bound<'py, PyAny>) -> PyResult<Bound<'py, PyBytes>> {
-    let packed = rmp_serde::to_vec(&ToRust(args, MAX_DEPTH))
+pub fn pack<'py>(py: Python<'py>, value: Bound<'py, PyAny>) -> PyResult<Bound<'py, PyBytes>> {
+    let packed = rmp_serde::to_vec(&ToRust(value, MAX_DEPTH))
         .map_err(|e| PyTypeError::new_err(e.to_string()))?;
     Ok(PyBytes::new(py, &packed))
 }
@@ -32,7 +32,7 @@ pub fn unpack<'py>(py: Python<'py>, packed: &[u8]) -> PyResult<Bound<'py, PyAny>
     decoder.set_max_depth(MAX_DEPTH);
     FromRust(py)
         .deserialize(&mut decoder)
-        .map_err(|e| MurmerError::new_err(format!("can't read the reply: {e}")))
+        .map_err(|e| MurmerError::new_err(format!("can't read what Rust sent: {e}")))
 }
 
 /// A Python value, and how many more levels it may nest.
@@ -79,9 +79,7 @@ impl Serialize for ToRust<'_> {
             out.collect_map(items.map(|(k, v)| (ToRust(k, depth), ToRust(v, depth))))
         } else {
             let name = value.get_type().name().map_err(S::Error::custom)?;
-            Err(S::Error::custom(format!(
-                "can't send a {name} to a Rust actor"
-            )))
+            Err(S::Error::custom(format!("can't send a {name} to Rust")))
         }
     }
 }

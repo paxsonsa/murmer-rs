@@ -17,7 +17,7 @@ use murmer::cluster::remote::run_actor_stream_writer;
 use murmer::cluster::sync::{SpawnRegistry, TypeRegistry};
 use murmer::cluster::transport::{Transport, peer_addr};
 use murmer::receptionist::Visibility;
-use murmer::{Receptionist, ResponseRegistry, System};
+use murmer::{MurmerClient, Receptionist, ResponseRegistry, System};
 use murmer_cluster_tests::actors::*;
 use tokio::sync::mpsc;
 
@@ -28,17 +28,7 @@ async fn an_edge_client_can_only_call_public_actors() {
     let _ = tracing_subscriber::fmt().with_test_writer().try_init();
     murmer::cluster::install_default_crypto();
 
-    let config = ClusterConfigBuilder::new()
-        .name("server")
-        .listen("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
-        .cookie(COOKIE)
-        .secret_key(iroh::SecretKey::generate())
-        .discovery(Discovery::None)
-        .build()
-        .unwrap();
-    let server = System::clustered(config, TypeRegistry::from_auto(), SpawnRegistry::new())
-        .await
-        .unwrap();
+    let server = server().await;
     server.start_public("ping/public", PingPong, PingPongState::new("public"));
     server.start("ping/internal", PingPong, PingPongState::new("internal"));
     server.start_private("ping/private", PingPong, PingPongState::new("private"));
@@ -76,6 +66,46 @@ async fn an_edge_client_can_only_call_public_actors() {
     }
 
     server.shutdown().await;
+}
+
+#[murmer::remote]
+trait Pinged {
+    fn ping(from: &str) -> String;
+}
+
+#[tokio::test]
+async fn an_edge_client_can_use_a_trait() {
+    murmer::cluster::install_default_crypto();
+    let server = server().await;
+    server.start("ping/internal", PingPong, PingPongState::new("internal"));
+
+    let address = server.endpoint_addr().unwrap();
+    let client = MurmerClient::connect(address, COOKIE).await.unwrap();
+    let wait = Duration::from_secs(5);
+    let (found, _) = tokio::join!(client.lookup_as_wait::<Pinged>("ping", wait), async {
+        server.start_public("ping", PingPong, PingPongState::new("public"));
+    });
+    let answer = found.unwrap().ping("edge").await.unwrap();
+    assert_eq!(answer, "pong from public (pinged by edge)");
+    assert!(client.lookup_as::<Pinged>("ping").is_some());
+    assert!(client.lookup_as::<Pinged>("ping/internal").is_none());
+
+    client.disconnect().await;
+    server.shutdown().await;
+}
+
+async fn server() -> System {
+    let config = ClusterConfigBuilder::new()
+        .name("server")
+        .listen("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+        .cookie(COOKIE)
+        .secret_key(iroh::SecretKey::generate())
+        .discovery(Discovery::None)
+        .build()
+        .unwrap();
+    System::clustered(config, TypeRegistry::from_auto(), SpawnRegistry::new())
+        .await
+        .unwrap()
 }
 
 /// Call the actor at `label` on `node_id`, whether or not we were told about it.

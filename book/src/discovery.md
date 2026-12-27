@@ -36,7 +36,21 @@ If the label doesn't exist or the type doesn't match, `None` is returned. For re
 
 ### Calling an actor without its type
 
-A node can see actors whose type it doesn't have, because another program in the cluster defines them. `lookup` can't return those, but `lookup_untyped` can. You call their handlers by name, and you encode the arguments and the reply as [MessagePack](https://msgpack.org) yourself:
+A node can see actors whose type it doesn't have, because another program in the cluster defines them. `lookup` can't return those. Describe the handlers with a trait and use `lookup_as`:
+
+```rust,ignore
+#[murmer::remote]
+trait Inventory {
+    fn add(item: &str, count: u32) -> u32;
+}
+
+let inventory = system.lookup_as::<Inventory>("inventory").unwrap();
+let count = inventory.add("mug", 3).await?;
+```
+
+This is how you [call a Python actor](./python.md#calling-a-python-actor-from-rust). `lookup_as` can't check that the actor has these handlers, so a wrong trait only shows up as an error when you make a call. If you do have the type, use `lookup`. The compiler checks those calls, and they're smaller on the wire.
+
+If you don't know the handlers until your program runs, use `lookup_untyped`. You pass the handler's name as a string, and you encode the arguments and the reply as [MessagePack](https://msgpack.org) yourself:
 
 ```rust,ignore
 let inventory = system.lookup_untyped("inventory").unwrap();
@@ -44,7 +58,7 @@ let reply = inventory.call("add", rmp_serde::to_vec(&("mug", 3))?).await?;
 let count: u32 = rmp_serde::from_slice(&reply)?;
 ```
 
-This is how [Python calls Rust actors](./python.md#calling-a-rust-actor). In Rust, use `lookup` when you can. The compiler checks those calls, and they're smaller on the wire.
+This is how [Python calls Rust actors](./python.md#calling-a-rust-actor).
 
 ### State observation
 
