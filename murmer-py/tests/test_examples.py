@@ -13,6 +13,12 @@ OUTPUT = {
     "counter.py": ["5", "6"],
     "group.py": ["resized 6 images", "resizer/0 did 3", "resizer/1 did 3"],
     "greeter.py": ["hello ada, you are visitor 1", "hello grace, you are visitor 2"],
+    "restarting.py": [
+        "answer 1 from big-model",
+        "answer 2 from big-model",
+        "lost that one: the process for 'model' exited with code 1",
+        "answer 1 from big-model",
+    ],
     "waiting.py": [
         "don't call yourself: still waiting after 1 second",
         "do: paid 30",
