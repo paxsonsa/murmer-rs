@@ -13,7 +13,9 @@ services:
     environment:
       MURMER_NODE: alpha          # seed node (no MURMER_SEED)
     ports:
-      - "7100:7100/udp"
+      # Only for this machine. The demo's cookie is in the source code, so anyone
+      # who can reach this port can join.
+      - "127.0.0.1:7100:7100/udp"
     volumes:
       - ./keys:/keys
     networks:

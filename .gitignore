@@ -13,3 +13,8 @@ pbcopy
 # murmer node key files (generated at runtime — never commit secret keys)
 keys/
 *.key
+
+# Secrets and local settings
+.env
+.claude/settings.local.json
+.claude/worktrees/

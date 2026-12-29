@@ -1,0 +1,13 @@
+# `COPY . .` in the Dockerfile copies everything that isn't listed here.
+
+# Node keys
+keys/
+**/*.key
+.env
+
+# Build output and local files
+**/target/
+**/.venv/
+.claude/
+.llm/
+memory/
