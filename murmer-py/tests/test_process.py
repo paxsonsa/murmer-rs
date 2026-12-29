@@ -250,7 +250,7 @@ async def test_an_actor_can_stop_itself(tmp_path):
         assert await worker.quit(str(tmp_path / "out")) == "bye"
         assert await gone(system, "worker")
         await asyncio.to_thread(host.reader.join, 10)
-        assert host.process.exitcode == 0
+        assert host.child.process.exitcode == 0
         assert (tmp_path / "out").read_text() == "clean exit"
 
 
@@ -269,7 +269,7 @@ async def test_process_dies_between_calls():
     async with murmer.System.local() as system:
         worker = await system.start_process("worker", Worker)
         (host,) = system._processes
-        host.process.kill()
+        host.child.process.kill()
         assert await gone(system, "worker")
         with pytest.raises(murmer.ActorUnavailable):
             await worker.increment()
@@ -285,7 +285,7 @@ async def test_shutdown_ends_a_busy_process(monkeypatch):
     start = time.monotonic()
     await system.shutdown()
     assert time.monotonic() - start < 5
-    assert not host.process.is_alive()
+    assert not host.child.process.is_alive()
     with pytest.raises(murmer.ActorUnavailable):
         await call
 

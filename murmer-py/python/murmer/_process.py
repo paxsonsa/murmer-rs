@@ -83,21 +83,23 @@ def _settle(future: Future, result: Any) -> None:
 # =============================================================================
 
 
-class ProcessHost:
-    """Stands in for ``_Host`` when the actor is in another process."""
+class _Child:
+    """One process that runs the actor, and this side of the pipe to it."""
 
     def __init__(
-        self, system: System, label: str, factory: Callable, args: tuple, kwargs: dict
+        self,
+        system: System,
+        label: str,
+        loop: asyncio.AbstractEventLoop,
+        factory: Callable,
+        args: tuple,
+        kwargs: dict,
     ) -> None:
         self._system = system
         self._label = label
-        self._loop = asyncio.get_running_loop()
-        self._replies: queue.SimpleQueue[bytes | None] = queue.SimpleQueue()
+        self._loop = loop
         self._groups: dict[str, _native.Group] = {}
-        self._registered = False
-        self._closing = False
-        self._gone = False
-        self.ready: Future[None] = Future()
+        self.replies: queue.SimpleQueue[bytes | None] = queue.SimpleQueue()
 
         ours, theirs = _SPAWN.Pipe()
         self._pipe = _Pipe(ours)
@@ -113,74 +115,43 @@ class ProcessHost:
         finally:
             theirs.close()
 
-        self.reader = threading.Thread(target=self._read, name=f"murmer {label}", daemon=True)
-        system._processes.add(self)
-        _running.add(self)
-        self.reader.start()
-
-    def _murmer_dispatch(self, method: str, payload: bytes) -> bytes:
-        return self._request("call", method, payload)
-
-    def _murmer_terminated(self, label: str) -> bytes:
-        return self._request("terminated", label)
-
-    def _request(self, *message: Any) -> bytes:
-        # If the process is gone, the reader has left a None in the queue.
-        with contextlib.suppress(OSError):
+    def send(self, *message: Any) -> bool:
+        """``False`` if the process is gone and can't have seen all of it."""
+        try:
             self._pipe.send(*message)
-        reply = self._replies.get()
-        if reply is None:
-            self._replies.put(None)
-            return _encode_error(_UNAVAILABLE, self._exited())
-        return reply
+        except OSError:
+            return False
+        return True
 
-    def _murmer_stopped(self) -> None:
-        self.close()
-
-    def registered(self) -> None:
-        """The actor is in the registry now, so take it out if the process dies."""
-        self._registered = True
-        if self._gone:
-            self._system.stop(self._label)
-
-    def close(self) -> None:
-        """Ask the process to exit once it finishes its current call."""
-        self._closing = True
-        with contextlib.suppress(OSError):
-            self._pipe.send("exit")
-
-    def kill(self) -> None:
-        self._closing = True
-        self.process.kill()
-
-    def _exited(self) -> str:
+    def exited(self) -> str:
         return f"the process for {self._label!r} exited with code {self.process.exitcode}"
 
-    def _read(self) -> None:
+    def wait_until_ready(self) -> MurmerError | None:
+        """``None`` once the actor exists. If that fails, the process is dead."""
+        error = None
         pipe = self._pipe.connection
         with contextlib.suppress(EOFError, OSError):
             # On Windows the pipe stays open if the process dies before it picks up
             # its end, so watch the process too until the first message.
             if pipe in wait([pipe, self.process.sentinel]):
-                while True:
-                    kind, *rest = pipe.recv()
-                    getattr(self, f"_on_{kind}")(*rest)
-
+                _, *raised = pipe.recv()
+                if not raised:
+                    return None
+                error = HandlerError(*raised)
+                self.process.kill()  # It has nothing left to do.
         self.process.join()
-        self._gone = True
-        self._system._processes.discard(self)
-        _running.discard(self)
-        self._replies.put(None)
-        if not self.ready.done():
-            _settle(self.ready, MurmerError(f"{self._exited()} before the actor started"))
-        if self._registered and not self._closing:
-            self._system.stop(self._label)
+        return error or MurmerError(f"{self.exited()} before the actor started")
 
-    def _on_ready(self, *error: str) -> None:
-        _settle(self.ready, HandlerError(*error) if error else None)
+    def read(self) -> None:
+        """Do what the process asks, until it's dead."""
+        with contextlib.suppress(EOFError, OSError):
+            while True:
+                kind, *rest = self._pipe.connection.recv()
+                getattr(self, f"_on_{kind}")(*rest)
+        self.process.join()
 
     def _on_reply(self, reply: bytes) -> None:
-        self._replies.put(reply)
+        self.replies.put(reply)
 
     def _on_stop(self, label: str) -> None:
         self._system.stop(label)
@@ -233,8 +204,72 @@ class ProcessHost:
         await asyncio.to_thread(self._answer, request, answer)
 
     def _answer(self, request: int, answer: Any) -> None:
-        with contextlib.suppress(OSError):
-            self._pipe.send("answer", request, answer)
+        self.send("answer", request, answer)
+
+
+class ProcessHost:
+    """Stands in for ``_Host`` when the actor is in another process."""
+
+    def __init__(
+        self, system: System, label: str, factory: Callable, args: tuple, kwargs: dict
+    ) -> None:
+        self._system = system
+        self._label = label
+        self._registered = False
+        self._closing = False
+        self._gone = False
+        self.ready: Future[None] = Future()
+        self.child = _Child(system, label, asyncio.get_running_loop(), factory, args, kwargs)
+
+        self.reader = threading.Thread(target=self._read, name=f"murmer {label}", daemon=True)
+        system._processes.add(self)
+        _running.add(self)
+        self.reader.start()
+
+    def _murmer_dispatch(self, method: str, payload: bytes) -> bytes:
+        return self._request("call", method, payload)
+
+    def _murmer_terminated(self, label: str) -> bytes:
+        return self._request("terminated", label)
+
+    def _request(self, *message: Any) -> bytes:
+        # If the process is gone, the reader has left a None in the queue.
+        self.child.send(*message)
+        reply = self.child.replies.get()
+        if reply is None:
+            self.child.replies.put(None)
+            return _encode_error(_UNAVAILABLE, self.child.exited())
+        return reply
+
+    def _murmer_stopped(self) -> None:
+        self.close()
+
+    def registered(self) -> None:
+        """The actor is in the registry now, so take it out if the process dies."""
+        self._registered = True
+        if self._gone:
+            self._system.stop(self._label)
+
+    def close(self) -> None:
+        """Ask the process to exit once it finishes its current call."""
+        self._closing = True
+        self.child.send("exit")
+
+    def kill(self) -> None:
+        self._closing = True
+        self.child.process.kill()
+
+    def _read(self) -> None:
+        error = self.child.wait_until_ready()
+        _settle(self.ready, error)
+        if error is None:
+            self.child.read()
+        self._gone = True
+        self._system._processes.discard(self)
+        _running.discard(self)
+        self.child.replies.put(None)
+        if self._registered and not self._closing:
+            self._system.stop(self._label)
 
 
 def close_all(hosts: Iterable[ProcessHost]) -> None:
