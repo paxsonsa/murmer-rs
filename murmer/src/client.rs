@@ -74,7 +74,7 @@ use crate::cluster::net::{Net, RecvHalf, run_control_stream_reader};
 use crate::cluster::sync::{TypeRegistry, apply_remote_ops};
 use crate::cluster::transport::{Transport, peer_addr};
 use crate::endpoint::Endpoint;
-use crate::receptionist::{ActorEvent, Receptionist, ReceptionistConfig};
+use crate::receptionist::{ActorEvent, Receptionist, ReceptionistConfig, RemoteCaller};
 use crate::untyped::UntypedEndpoint;
 
 // =============================================================================
@@ -393,6 +393,7 @@ fn spawn_edge_event_loop(
         control_recv,
         control_in_tx,
         server_node_id.clone(),
+        RemoteCaller::Member,
         shutdown.clone(),
     ));
 

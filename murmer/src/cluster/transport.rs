@@ -45,6 +45,10 @@ use super::net::{
 /// ALPN identifying the murmer cluster protocol on iroh connections.
 pub const MURMER_ALPN: &[u8] = b"murmer/cluster/1";
 
+/// How long a peer has to finish the handshake once it is connected. Keep-alives
+/// would let one that never does hold its connection open forever.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Convert an iroh [`EndpointAddr`] into the seam-neutral [`PeerAddr`] the
 /// [`Net`] trait dials with. This is the iroh→seam direction (the inverse of
 /// what [`Net::connect`] does internally); it lives here, at the iroh boundary,
@@ -94,6 +98,7 @@ pub struct Transport {
     connections: Arc<RwLock<HashMap<String, NodeConnection>>>,
     shutdown: CancellationToken,
     connection_events_tx: mpsc::UnboundedSender<ConnectionEvent>,
+    allowlist: Allowlist,
     /// Whether this transport is a pure Edge client (no server, no actor hosting).
     is_edge_client: bool,
 }
@@ -188,6 +193,7 @@ impl Transport {
             connections: Arc::new(RwLock::new(HashMap::new())),
             shutdown: shutdown.clone(),
             connection_events_tx,
+            allowlist: allowlist.clone(),
             is_edge_client: false,
         });
 
@@ -244,6 +250,7 @@ impl Transport {
             connections: Arc::new(RwLock::new(HashMap::new())),
             shutdown,
             connection_events_tx,
+            allowlist,
             is_edge_client: true,
         });
 
@@ -339,6 +346,15 @@ impl Transport {
     ) -> Result<(), ClusterError> {
         let mut conns = self.connections.write().await;
 
+        // The peer was on the allowlist when it connected, but may have been
+        // removed during the handshake. We hold the lock, so a removal after this
+        // check finds the connection in the pool and drops it.
+        let remote_id = connection.remote_id();
+        if !self.allowlist.is_allowed(&remote_id) {
+            connection.close(VarInt::from_u32(3), b"endpoint not in allowlist");
+            return Err(ClusterError::NotInAllowlist(remote_id.to_string()));
+        }
+
         // Find an existing connection to the same endpoint id (any incarnation).
         let stale_key = conns
             .iter()
@@ -414,6 +430,10 @@ impl Transport {
     }
 
     /// Drop live connections to peers revoked from the allowlist.
+    ///
+    /// A message only means that the allowlist changed. The channel forgets the
+    /// oldest ones when many peers are revoked at once, so this goes by the
+    /// allowlist and not by the ids it is sent.
     async fn revocation_loop(
         self: Arc<Self>,
         mut revoked_rx: tokio::sync::broadcast::Receiver<EndpointId>,
@@ -421,17 +441,14 @@ impl Transport {
         loop {
             tokio::select! {
                 msg = revoked_rx.recv() => {
-                    let revoked = match msg {
-                        Ok(id) => id,
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(_) => break,
-                    };
+                    if let Err(tokio::sync::broadcast::error::RecvError::Closed) = msg {
+                        break;
+                    }
                     let keys: Vec<String> = {
                         let conns = self.connections.read().await;
-                        let revoked_id = NodeId(revoked.to_string());
                         conns
                             .iter()
-                            .filter(|(_, nc)| nc.remote_identity.endpoint_id == revoked_id)
+                            .filter(|(_, nc)| !self.allowlist.is_allowed(&nc.connection.remote_id()))
                             .map(|(k, _)| k.clone())
                             .collect()
                     };
@@ -455,14 +472,18 @@ impl Transport {
         let remote_id = connection.remote_id();
         tracing::debug!(endpoint_id = %remote_id, "Incoming connection");
 
-        // Accept the first bidirectional stream — this is the control stream.
-        let (send, recv) = connection
-            .accept_bi()
-            .await
-            .map_err(|e| ClusterError::Connection(e.to_string()))?;
+        let (send, peer_handshake, recv) = in_time(async {
+            // Accept the first bidirectional stream — this is the control stream.
+            let (send, recv) = connection
+                .accept_bi()
+                .await
+                .map_err(|e| ClusterError::Connection(e.to_string()))?;
 
-        // Read peer's handshake — recv stream stays alive.
-        let (peer_handshake, recv) = read_handshake(recv).await?;
+            // Read peer's handshake — recv stream stays alive.
+            let (peer_handshake, recv) = read_handshake(recv).await?;
+            Ok((send, peer_handshake, recv))
+        })
+        .await?;
 
         // Validate against the authenticated key (expected == actual for inbound).
         self.validate_handshake(&connection, &peer_handshake, remote_id)?;
@@ -582,7 +603,7 @@ impl Net for Transport {
             .map_err(|e| ClusterError::Transport(e.to_string()))?;
 
         // Read the peer's handshake response — recv stream stays alive.
-        let (peer_handshake, recv) = read_handshake(recv).await?;
+        let (peer_handshake, recv) = in_time(read_handshake(recv)).await?;
 
         self.validate_handshake(&connection, &peer_handshake, target_id)?;
 
@@ -704,6 +725,15 @@ fn new_connection_wins(
     we_are_lower: bool,
 ) -> bool {
     existing_dialed_by_us != new_dialed_by_us && new_dialed_by_us == we_are_lower
+}
+
+/// Fail if the peer takes longer than [`HANDSHAKE_TIMEOUT`].
+async fn in_time<T>(
+    handshake: impl Future<Output = Result<T, ClusterError>>,
+) -> Result<T, ClusterError> {
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake)
+        .await
+        .unwrap_or_else(|_| Err(ClusterError::Timeout("no handshake from the peer".into())))
 }
 
 /// Read and validate a handshake from an iroh receive stream.
@@ -1004,5 +1034,56 @@ mod allowlist_tests {
 
         shutdown.cancel();
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn revoking_many_peers_at_once_drops_all_of_them() {
+        install_crypto();
+        let shutdown = CancellationToken::new();
+        let (b, _b_in, b_id) = bind_node("b", Allowlist::open(), shutdown.clone()).await;
+
+        // B, and more peers than the revocation channel has room for.
+        let path = tmp("revoke-many");
+        let mut set: HashSet<_> = (0..1000).map(|_| SecretKey::generate().public()).collect();
+        set.insert(eid(&b_id));
+        write_file(&path, &set).unwrap();
+        let a_allow =
+            Allowlist::new(AllowlistMode::Enforced(path.clone()), shutdown.clone()).unwrap();
+        let (a, mut a_in, a_id) = bind_node("a", a_allow, shutdown.clone()).await;
+
+        assert!(b.connect(dial_addr(&a, &a_id)).await.is_ok());
+        let _ic = a_in.recv().await.expect("A should accept B");
+
+        write_file(&path, &HashSet::new()).unwrap();
+        let dropped = tokio::time::timeout(Duration::from_secs(5), async {
+            while !a.connected_nodes().await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        assert!(dropped.await.is_ok(), "A still talks to a revoked peer");
+
+        shutdown.cancel();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_never_sends_its_handshake_is_dropped() {
+        install_crypto();
+        let shutdown = CancellationToken::new();
+        let (a, _a_in, a_id) = bind_node("a", Allowlist::open(), shutdown.clone()).await;
+
+        // Its keep-alives would hold the connection open forever.
+        let silent = Endpoint::builder(presets::Minimal)
+            .transport_config(build_transport_config(&TransportTuning::default()))
+            .bind()
+            .await
+            .unwrap();
+        let addr = EndpointAddr::from_parts(eid(&a_id), [TransportAddr::Ip(a.local_addr())]);
+        let connection = silent.connect(addr, MURMER_ALPN).await.unwrap();
+
+        // Longer than the idle timeout, to be sure that isn't what closed it.
+        let closed = tokio::time::timeout(Duration::from_secs(40), connection.closed()).await;
+        assert!(closed.is_ok(), "A is still waiting for a handshake");
+        shutdown.cancel();
     }
 }

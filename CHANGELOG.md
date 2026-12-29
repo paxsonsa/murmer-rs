@@ -2,6 +2,19 @@
 
 Notes for v0.4.1 and earlier are on the [releases page](https://github.com/paxsonsa/murmer-rs/releases).
 
+## Unreleased
+
+These are security fixes, so update every node. The first bug matters most, because using it only takes a network connection to a node.
+
+### Security
+
+- Anyone who could reach a node's port could crash it, even without the cookie. A message of about 10 bytes could claim to hold an exabyte of text, and the node tried to allocate that much. Nodes now limit how much memory a message can ask for. If you use an allowlist, only peers on the list could do this.
+- An edge client could send commands that are meant for cluster members. It could stop your actors, start new ones and disconnect other nodes. Now it can only ask which public actors there are.
+- A node could tell the others that a different node had left, and they disconnected it. Now a node can only say that about itself.
+- If you removed more than 64 peers from the allowlist at once, some of them could stay connected.
+- A node kept collecting data after a peer announced a message over the 4 MB limit, until it ran out of memory. Now it closes the stream, and calls waiting on that stream fail.
+- A peer that connected but never finished the handshake could stay connected forever. Now it has 10 seconds.
+
 ## 0.6.0
 
 Rust and Python actors can now call each other. Python also gets groups, and its actors can watch other actors.
