@@ -223,7 +223,9 @@ if __name__ == "__main__":  # the new process imports this file, so this line is
 
 Don't do that for actors that are quick or mostly wait. Each process costs about 16 MB, and calls to it take longer.
 
-To share work between actors, put them in a group. To find out when an actor stops, watch it. murmer never restarts a Python actor, so that's also how you replace one that died. Both need murmer 0.6.0 or newer.
+If the process dies, the actor is gone. To get it back, pass `restart=True` to `start_process`. It needs a murmer newer than 0.6.0. The new process runs the constructor again with the same arguments, so load everything there and don't count on the old state. The call it was working on raises `murmer.ActorUnavailable`, and murmer doesn't run it again. The label, groups and endpoints keep working, and other calls wait for the new process. If it dies again after 5 restarts in a row, murmer gives up.
+
+To share work between actors, put them in a group. To find out when an actor stops, watch it. That's also how you replace one that `restart=True` can't bring back, like an actor on a node that died. Both need murmer 0.6.0 or newer.
 
 ```python
 import asyncio

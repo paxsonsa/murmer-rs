@@ -2,6 +2,12 @@
 
 Notes for v0.4.1 and earlier are on the [releases page](https://github.com/paxsonsa/murmer-rs/releases).
 
+## Unreleased
+
+### Added
+
+- Python: `start_process(..., restart=True)` starts a new process when an actor's process dies. The label, the groups and the endpoints keep working on every node. The state is lost, and so is the call it was working on. murmer gives up if it dies again after 5 restarts in a row. See [Restarting an actor that crashed](https://paxsonsa.github.io/murmer-rs/python.html#restarting-an-actor-that-crashed) in the book. ([#99](https://github.com/paxsonsa/murmer-rs/pull/99))
+
 ## 0.6.0
 
 Rust and Python actors can now call each other. Python also gets groups, and its actors can watch other actors.
