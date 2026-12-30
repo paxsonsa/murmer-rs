@@ -104,6 +104,12 @@ impl Clerk {
     fn ask(&self, _ctx: &ActorContext<Self>, _state: &mut ()) -> String {
         "from the clerk".to_string()
     }
+
+    #[handler]
+    async fn nap(&mut self, ctx: &ActorContext<Self>, _state: &mut ()) {
+        let runtime = Arc::clone(ctx.receptionist().runtime());
+        runtime.sleep(A_SECOND).await;
+    }
 }
 
 /// The same handlers, called by name.
@@ -281,6 +287,29 @@ fn a_call_that_waits_for_its_reply_does_not_hold_up_the_next() {
 }
 
 #[test]
+fn a_forwarded_call_does_not_hold_up_the_next() {
+    every_way(|cluster, from, desk| {
+        let runtime = runtime(cluster);
+        let clerk = cluster.system("host").lookup::<Clerk>("clerk").unwrap();
+        let _ = call(&runtime, async move { clerk.nap().await });
+        cluster.pump();
+        let forwarded = call(&runtime, ask!(desk, ask_clerk));
+        let next = call(&runtime, ask!(desk, early));
+        cluster.advance(A_SECOND / 2);
+        let next = next();
+        assert!(
+            matches!(&next, Some(Ok(a)) if a == "early"),
+            "{from}: {next:?}"
+        );
+        assert!(forwarded().is_none(), "{from}: the clerk is awake");
+
+        cluster.advance(A_SECOND);
+        let forwarded = forwarded();
+        assert!(matches!(&forwarded, Some(Ok(_))), "{from}: {forwarded:?}");
+    });
+}
+
+#[test]
 fn a_late_reply_does_not_wait_for_the_next_handler() {
     every_way(|cluster, from, desk| {
         let runtime = runtime(cluster);
@@ -323,7 +352,7 @@ fn a_reply_can_come_after_the_actor_stopped() {
     });
 }
 
-/// The actor gets one call at a time from each node, until the handler returns.
+/// An actor gets one call at a time from each node.
 #[test]
 fn a_node_with_many_calls_does_not_crowd_out_the_others() {
     let mut cluster = SimCluster::builder(1)

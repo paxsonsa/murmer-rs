@@ -28,6 +28,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::actor::{Actor, ActorContext, RemoteDispatch};
 use crate::instrument;
 use crate::lifecycle::{RestartPolicy, SystemSignal, TerminationReason};
+use crate::untyped::handler_name;
 use crate::wire::{DispatchRequest, EncodedCall, EnvelopeProxy, ReplyToken};
 
 /// Consecutive local mailbox messages processed before the dispatch channel
@@ -192,16 +193,14 @@ where
     #[cfg(feature = "monitor")]
     let start = std::time::Instant::now(); // determinism-gate: allow — monitor instrumentation (measurement, not control flow)
 
-    // `_running` tells the sender when the handler has returned.
     let DispatchRequest {
         invocation,
         respond_to,
-        running: _running,
     } = request;
     *ctx.reply_token.lock().unwrap() = Some(ReplyToken::Encoded {
         call: EncodedCall {
             call_id: invocation.call_id,
-            message_type: invocation.message_type.clone(),
+            by_name: handler_name(&invocation.message_type).is_some(),
             respond_to,
         },
         encode: None,
@@ -210,9 +209,9 @@ where
     let fut = actor.dispatch_remote(ctx, state, &invocation.message_type, &invocation.payload);
     let result = AssertUnwindSafe(fut).catch_unwind().await;
 
-    // If it's gone, the handler took over the reply.
     let unclaimed = match ctx.reply_token.lock().unwrap().take() {
         Some(ReplyToken::Encoded { call, .. }) => Some(call),
+        // The handler took over the reply.
         _ => None,
     };
     match result {

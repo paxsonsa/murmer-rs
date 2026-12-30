@@ -48,6 +48,8 @@ use crate::wire::{DispatchRequest, RemoteInvocation, ResponseRegistry, SendError
 /// Starts the message type of a call by name. A `TYPE_ID` is a Rust path, so it
 /// can't start with this.
 const BY_NAME: char = '@';
+/// The message type of some call by name, for code that only needs the format.
+pub(crate) const ANY_BY_NAME: &str = "@";
 
 /// The first byte of a reply: the handler returned this value.
 const VALUE: u8 = 0;

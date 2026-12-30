@@ -29,7 +29,6 @@
 //! lives in `Actor::State`. This separation enables the supervisor to manage
 //! state across restarts independently of the actor's handler logic.
 
-use std::any::Any;
 use std::fmt::Debug;
 use std::future::Future;
 use std::marker::PhantomData;
@@ -516,21 +515,22 @@ impl<A: Actor + 'static> ActorContext<A> {
     /// The reply channel of the current message, if nothing has claimed it yet.
     /// `who` is for the panic.
     fn take_reply<R: Send + 'static>(&self, who: &str) -> Option<ReplySender<R>> {
-        fn typed<T: 'static>(token: Box<dyn Any + Send>, who: &str) -> T {
-            *token
-                .downcast()
-                .unwrap_or_else(|_| panic!("{who} called with wrong type — R must match M::Result"))
-        }
-
+        let wrong_type = "called with wrong type — R must match M::Result";
         // Let go of the lock before anything can panic.
         let token = self.reply_token.lock().unwrap().take()?;
         Some(match token {
-            ReplyToken::Typed(sender) => typed(sender, who),
+            ReplyToken::Typed(sender) => match sender.downcast() {
+                Ok(sender) => *sender,
+                Err(_) => panic!("{who} {wrong_type}"),
+            },
             ReplyToken::Encoded { call, encode } => {
-                let encode = encode.unwrap_or_else(|| {
-                    panic!("{who} needs a RemoteDispatch that #[handlers] generated")
-                });
-                ReplySender::encoded(call, typed::<EncodeReply<R>>(encode, who))
+                let Some(encode) = encode else {
+                    panic!("{who} needs a RemoteDispatch that #[handlers] generated");
+                };
+                match encode.downcast_ref::<EncodeReply<R>>() {
+                    Some(encode) => ReplySender::encoded(call, *encode),
+                    None => panic!("{who} {wrong_type}"),
+                }
             }
         })
     }
@@ -540,12 +540,12 @@ impl<A: Actor + 'static> ActorContext<A> {
     #[doc(hidden)]
     pub fn encode_replies_with<R: Send + 'static>(
         &self,
-        encode: fn(&R, &str) -> Result<Vec<u8>, DispatchError>,
+        encode: &'static fn(&R, &str) -> Result<Vec<u8>, DispatchError>,
     ) {
         if let Some(ReplyToken::Encoded { encode: slot, .. }) =
             &mut *self.reply_token.lock().unwrap()
         {
-            *slot = Some(Box::new(encode as EncodeReply<R>));
+            *slot = Some(encode);
         }
     }
 
@@ -575,6 +575,7 @@ impl<A: Actor + 'static> ActorContext<A> {
     pub fn reply_sender<R: Send + 'static>(&self) -> ReplySender<R> {
         self.take_reply("ctx.reply_sender()")
             .expect("ctx.reply_sender() called but reply already consumed")
+            .later()
     }
 
     /// Forward the current message's reply responsibility to another local actor.
@@ -602,7 +603,7 @@ impl<A: Actor + 'static> ActorContext<A> {
         M::Result: Send + 'static,
     {
         match self.take_reply("ctx.forward()") {
-            Some(sender) => endpoint.send_with_reply_sender(message, sender),
+            Some(sender) => endpoint.send_with_reply_sender(message, sender.later()),
             None => {
                 tracing::debug!("ctx.forward() called but reply already consumed");
                 false

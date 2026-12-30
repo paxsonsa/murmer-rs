@@ -20,20 +20,18 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::receptionist::{Receptionist, RemoteCaller};
-use crate::wire::{DispatchRequest, RemoteInvocation, RemoteResponse};
+use crate::wire::{DispatchRequest, RemoteInvocation, RemoteResponse, RespondTo, StreamResponse};
 
 /// The calls from one stream that still need a response.
 ///
 /// It gives an actor one call at a time. Otherwise a node that makes a lot of calls
 /// would fill the actor's queue, and calls from other nodes would have to wait for
-/// all of them. A handler can also return and reply later. Then the next call can
-/// go ahead, because the reply might depend on it.
+/// all of them. If a handler takes over the reply to send it later, the next call
+/// can go ahead, because the reply might depend on it.
 #[derive(Default)]
 pub(crate) struct OpenCalls {
-    /// The handler for this one hasn't returned yet.
-    current: Option<(Response, oneshot::Receiver<()>)>,
-    /// The handlers for these have returned, but they will reply later.
-    later: FuturesUnordered<Response>,
+    current: Option<(u64, oneshot::Receiver<StreamResponse>)>,
+    later: FuturesUnordered<LateResponse>,
 }
 
 impl OpenCalls {
@@ -55,47 +53,49 @@ impl OpenCalls {
     ) {
         let call_id = invocation.call_id;
         let (respond_to, response) = oneshot::channel();
-        let (running, returned) = oneshot::channel();
         // If this fails, it drops `respond_to`.
         let _ = dispatch_tx.send(DispatchRequest {
             invocation,
-            respond_to,
-            running: Some(running),
+            respond_to: RespondTo::Stream(respond_to),
         });
-        self.current = Some((Response { call_id, response }, returned));
+        self.current = Some((call_id, response));
     }
 
     /// The next response. `None` if there isn't one yet, but the actor can have
     /// another call. Waits forever if there are no calls.
     pub(crate) async fn next(&mut self) -> Option<RemoteResponse> {
-        let Some((response, returned)) = &mut self.current else {
+        let Some((call_id, response)) = &mut self.current else {
             return match self.later.next().await {
                 None => std::future::pending().await,
                 response => response,
             };
         };
+        let call_id = *call_id;
         tokio::select! {
             biased;
             response = response => {
                 self.current = None;
-                Some(response)
-            }
-            _ = returned => {
-                self.later.extend(self.current.take().map(|(response, _)| response));
-                None
+                match response {
+                    Ok(StreamResponse::Now(response)) => Some(response),
+                    Ok(StreamResponse::Later(response)) => {
+                        self.later.push(LateResponse { call_id, response });
+                        None
+                    }
+                    Err(_) => Some(RemoteResponse::dropped(call_id)),
+                }
             }
             Some(response) = self.later.next() => Some(response),
         }
     }
 }
 
-/// Resolves to an error if the actor drops the call.
-struct Response {
+/// Resolves to an error if the handler lets go of the reply without sending one.
+struct LateResponse {
     call_id: u64,
     response: oneshot::Receiver<RemoteResponse>,
 }
 
-impl Future for Response {
+impl Future for LateResponse {
     type Output = RemoteResponse;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<RemoteResponse> {

@@ -151,6 +151,8 @@ impl Builds {
 
 The actor takes its next message as soon as the handler returns, so callers can wait without holding it up. You can also move the `ReplySender` into `ctx.spawn` and reply from there. If you drop it without sending, the call fails with `SendError::ResponseDropped`.
 
+murmer doesn't limit how many calls can wait. If edge clients can call the actor, set a limit yourself.
+
 There are two more ways to reply. murmer ignores what the handler returns here too.
 
 - `ctx.reply(value)` replies right away, and the handler keeps running.

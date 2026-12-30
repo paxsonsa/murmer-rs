@@ -32,6 +32,7 @@ use tokio::sync::oneshot;
 
 use crate::actor::{Actor, ActorContext, AsyncHandler, DispatchError, Handler, Message};
 use crate::instrument;
+use crate::untyped::ANY_BY_NAME;
 
 // =============================================================================
 // WIRE TYPES
@@ -105,19 +106,28 @@ impl RemoteResponse {
 /// ```
 pub struct DispatchRequest {
     pub invocation: RemoteInvocation,
-    pub respond_to: oneshot::Sender<RemoteResponse>,
-    /// Dropped when the handler returns, which can be before there's a response.
-    pub(crate) running: Option<oneshot::Sender<()>>,
+    pub(crate) respond_to: RespondTo,
 }
 
 impl DispatchRequest {
     pub fn new(invocation: RemoteInvocation, respond_to: oneshot::Sender<RemoteResponse>) -> Self {
         Self {
             invocation,
-            respond_to,
-            running: None,
+            respond_to: RespondTo::Caller(respond_to),
         }
     }
+}
+
+pub(crate) enum RespondTo {
+    Caller(oneshot::Sender<RemoteResponse>),
+    /// A stream that holds back its next call until it hears about this one.
+    Stream(oneshot::Sender<StreamResponse>),
+}
+
+pub(crate) enum StreamResponse {
+    Now(RemoteResponse),
+    /// The handler took over the reply. The stream can go on with its next call.
+    Later(oneshot::Receiver<RemoteResponse>),
 }
 
 // =============================================================================
@@ -198,14 +208,14 @@ enum ReplyTo<R> {
     Bytes(EncodedCall, EncodeReply<R>),
 }
 
-/// Encodes a reply in the format that the call with this message type came in.
+/// Encodes a reply. The text is a message type, which decides the format.
 pub(crate) type EncodeReply<R> = fn(&R, &str) -> Result<Vec<u8>, DispatchError>;
 
 /// A call that wants its reply encoded.
 pub(crate) struct EncodedCall {
     pub(crate) call_id: u64,
-    pub(crate) message_type: String,
-    pub(crate) respond_to: oneshot::Sender<RemoteResponse>,
+    pub(crate) by_name: bool,
+    pub(crate) respond_to: RespondTo,
 }
 
 impl EncodedCall {
@@ -216,7 +226,25 @@ impl EncodedCall {
             call_id: self.call_id,
             result,
         };
-        self.respond_to.send(response).is_ok() && is_value
+        let sent = match self.respond_to {
+            RespondTo::Caller(caller) => caller.send(response).is_ok(),
+            RespondTo::Stream(stream) => stream.send(StreamResponse::Now(response)).is_ok(),
+        };
+        sent && is_value
+    }
+
+    /// Don't hold up the stream's next call until this one has its response.
+    fn respond_later(self) -> Self {
+        let RespondTo::Stream(stream) = self.respond_to else {
+            return self;
+        };
+        let (respond_to, response) = oneshot::channel();
+        // If the stream is gone, `respond` finds out.
+        let _ = stream.send(StreamResponse::Later(response));
+        Self {
+            respond_to: RespondTo::Caller(respond_to),
+            ..self
+        }
     }
 }
 
@@ -230,7 +258,7 @@ pub(crate) enum ReplyToken {
     /// from `#[handlers]`.
     Encoded {
         call: EncodedCall,
-        encode: Option<Box<dyn Any + Send>>,
+        encode: Option<&'static (dyn Any + Send + Sync)>,
     },
 }
 
@@ -269,11 +297,23 @@ impl<R: Send + 'static> ReplySender<R> {
         match reply_to {
             Some(ReplyTo::Value(sender)) => sender.send(value).is_ok(),
             Some(ReplyTo::Bytes(call, encode)) => {
-                let result = encode(&value, &call.message_type);
+                let message_type = if call.by_name { ANY_BY_NAME } else { "" };
+                let result = encode(&value, message_type);
                 call.respond(result.map_err(|e| e.to_string()))
             }
             None => false,
         }
+    }
+
+    /// For a handler that replies some other time. See [`EncodedCall::respond_later`].
+    pub(crate) fn later(self) -> Self {
+        let mut reply_to = self.inner.lock().unwrap();
+        *reply_to = reply_to.take().map(|reply_to| match reply_to {
+            ReplyTo::Bytes(call, encode) => ReplyTo::Bytes(call.respond_later(), encode),
+            local => local,
+        });
+        drop(reply_to);
+        self
     }
 
     /// Check if the reply has already been sent.
