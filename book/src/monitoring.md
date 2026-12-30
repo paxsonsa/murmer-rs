@@ -43,11 +43,13 @@ Murmer instruments five categories of metrics automatically. You don't need to a
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
-| `murmer_actors_active` | gauge | `actor_type` | Currently running actors |
+| `murmer_actors_active` | gauge | `actor_type` | Actors this node knows about right now |
 | `murmer_actors_started_total` | counter | `actor_type` | Total actors started |
 | `murmer_actors_stopped_total` | counter | `actor_type`, `reason` | Total actors stopped (reason: `stopped`, `panicked`, `restart_limit_exceeded`) |
 | `murmer_actors_restarts_total` | counter | `actor_type` | Total actor restarts |
 | `murmer_actors_restart_limit_exceeded_total` | counter | `actor_type` | Times restart limits were hit |
+
+The first three also count the actors on other nodes, except private ones. So if you add up the numbers from all your nodes, you count most actors more than once.
 
 ### Message processing
 

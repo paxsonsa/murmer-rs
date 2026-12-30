@@ -193,6 +193,9 @@ impl Default for BackoffConfig {
 /// `&mut self` allows stateful factories (e.g. incrementing restart counters,
 /// loading config from disk).
 ///
+/// If `create` panics during a restart, that counts as another crash, and murmer
+/// calls it again after the next delay.
+///
 /// # Examples
 ///
 /// ```rust,ignore

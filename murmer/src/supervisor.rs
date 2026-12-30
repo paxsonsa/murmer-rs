@@ -19,7 +19,7 @@
 //! registered" state a test otherwise can't reach, because deregistration rides
 //! on a synchronous `Drop`. `None` in production.
 
-use std::panic::AssertUnwindSafe;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 
 use futures_util::FutureExt;
@@ -150,7 +150,12 @@ where
             signal = system_rx.recv() => {
                 match signal {
                     Some(SystemSignal::ActorTerminated(terminated)) => {
-                        actor.on_actor_terminated(&mut state, &terminated);
+                        let tell = || actor.on_actor_terminated(&mut state, &terminated);
+                        if let Err(panic_info) = catch_unwind(AssertUnwindSafe(tell)) {
+                            let msg = extract_panic_message(&panic_info);
+                            *exit_reason.lock().unwrap() = TerminationReason::Panicked(msg);
+                            break;
+                        }
                     }
                     Some(SystemSignal::Stop) => {
                         break;
