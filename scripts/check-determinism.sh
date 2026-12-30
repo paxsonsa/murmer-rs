@@ -69,9 +69,10 @@ CORE=(
 # The rand alternatives are word-bounded so the *module path* `rand::rngs::…`
 # does not match the global-fn form `rand::rng()` (that overlap used to flag the
 # legitimately-seeded `rand::rngs::StdRng`). The entropy entry points
-# (`OsRng`, `from_entropy`, `from_os_rng`) are listed explicitly so a generator
-# seeded from the OS still trips while a seeded `StdRng::seed_from_u64` passes.
-BANNED='tokio::spawn|tokio::time::|Instant::now|SystemTime::now|rand::(rng|random|thread_rng)\b|OsRng|from_entropy|from_os_rng'
+# (`make_rng`, `SysRng`, and their names before rand 0.10) are listed explicitly
+# so a generator seeded from the OS still trips while a seeded
+# `StdRng::seed_from_u64` passes.
+BANNED='tokio::spawn|tokio::time::|Instant::now|SystemTime::now|rand::(rng|random|thread_rng)\b|make_rng|SysRng|OsRng|from_entropy|from_os_rng'
 
 violations=0
 for f in "${CORE[@]}"; do

@@ -165,7 +165,7 @@ impl RandomPlacement {
 
 impl PlacementStrategy for RandomPlacement {
     fn fitness(&self, _node: &NodeInfo, _spec: &ActorSpec, _view: &ClusterView) -> f64 {
-        use rand::Rng;
+        use rand::RngExt;
         self.rng.lock().unwrap().random::<f64>()
     }
 

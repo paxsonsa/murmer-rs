@@ -38,7 +38,7 @@ murmer-macros = { workspace = true, optional = true }
 
 # Networking & clustering
 rustls = { version = "0.23", features = ["ring"] }
-foca = { version = "1.0", features = ["bincode-codec"] }
+foca = { version = "2.0", features = ["std", "serde"] }
 mdns-sd = "0.21"
 rand = { workspace = true }
 bytes = "1"
@@ -55,7 +55,7 @@ clap = { version = "4", features = ["derive"], optional = true }
 # Simulation runtime (feature = "sim"): deterministic, seedable PRNG for the
 # single-threaded sim executor. Kept out of the default build. (The executor
 # itself is hand-rolled in `sim.rs`; see `SimExecutor`.)
-rand_chacha = { version = "0.9", optional = true }
+rand_chacha = { version = "0.10", optional = true }
 
 [dev-dependencies]
 tracing-subscriber = { workspace = true }
