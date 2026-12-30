@@ -64,7 +64,7 @@ This is how [Python calls Rust actors](./python.md#calling-a-rust-actor).
 
 When an actor is registered, the receptionist becomes an observer of its state. If the actor stops or crashes, the receptionist is notified and removes the actor from its registry. This ensures the receptionist always has an up-to-date view of the actors in the system.
 
-If an actor restarts (via [supervision](./supervision.md)), the receptionist is notified but the actor remains available — the state is non-negative (alive or restarting, not dead).
+If an actor restarts (via [supervision](./supervision.md)), it leaves the registry when it crashes and comes back after the delay. Endpoints that you already have keep working.
 
 ## Reception keys and listings
 

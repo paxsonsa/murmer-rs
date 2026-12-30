@@ -362,3 +362,34 @@ fn an_actor_that_crashes_now_and_then_always_waits_the_first_delay() {
         assert_eq!(time_to_restart(&mut world, &job), FIRST_DELAY);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Visibility
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_actor_that_restarts_can_be_public_or_private() {
+    let mut world = SimWorld::new(1);
+    let mut events = world.system().subscribe_events();
+    let factory = || Jobs {
+        name: "a",
+        created: Arc::default(),
+    };
+    let config = config(RestartPolicy::Transient);
+    let system = world.system();
+    let public = system.start_public_with_config("public", factory(), config.clone());
+    let private = system.start_private_with_config("private", factory(), config);
+    for job in [public, private] {
+        let _ = world.send(&job, Crash);
+        world.advance(FIRST_DELAY);
+    }
+
+    let registered: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            ActorEvent::Registered { visibility, .. } => Some(visibility),
+            ActorEvent::Deregistered { .. } => None,
+        })
+        .collect();
+    use Visibility::{Private, Public};
+    assert_eq!(registered, [Public, Private, Public, Private]);
+}

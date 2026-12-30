@@ -133,7 +133,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-A panic in a handler stops the actor, and by default it stays stopped. To restart it, use `system.start_with_policy(label, factory, RestartPolicy::Transient)`. The [supervision chapter](https://raw.githubusercontent.com/paxsonsa/murmer-rs/main/book/src/supervision.md) shows how to write the factory. The state starts over after a restart.
+A panic in a handler stops the actor, and by default it stays stopped. To restart it, use `system.start_with_policy(label, factory, RestartPolicy::Transient)`. The [supervision chapter](https://raw.githubusercontent.com/paxsonsa/murmer-rs/main/book/src/supervision.md) shows how to write the factory. The state starts over after a restart. For a public or private actor, use `start_public_with_config` or `start_private_with_config`, which need a murmer newer than 0.6.0.
 
 ## Python
 
@@ -368,7 +368,7 @@ Call `system.shutdown().await` before the program ends, so the other nodes hear 
 
 Don't try to build these around it without asking the user:
 
-- Restart policies and edge clients in Python. They only exist in Rust.
+- Edge clients in Python. They only exist in Rust.
 - Saving an actor's state. It's gone when the actor stops, so write it to a file or a database yourself.
 
 ## More detail

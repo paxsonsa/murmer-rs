@@ -183,6 +183,9 @@ impl System {
     /// in-memory channels. In clustered mode, the actor is also registered
     /// for discovery by remote nodes.
     ///
+    /// If another actor on this node has the label, the new one replaces it and
+    /// the old one stops.
+    ///
     /// # Examples
     ///
     /// ```rust,ignore
@@ -467,6 +470,9 @@ impl System {
     // =========================================================================
 
     /// Stop an actor by label.
+    ///
+    /// Also works on an actor that has crashed and is waiting to restart. Either
+    /// way, a [`Permanent`](RestartPolicy::Permanent) actor comes back.
     ///
     /// # Examples
     ///

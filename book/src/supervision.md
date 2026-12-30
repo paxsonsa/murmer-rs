@@ -69,6 +69,8 @@ let endpoint = receptionist.start_with_config(
 );
 ```
 
+`start_with_config` starts an internal actor. If [edge clients](./edge-clients.md#visibility-controlling-what-edge-clients-see) need to call it, use `start_public_with_config`, and if it should stay on its own node, use `start_private_with_config`. Both take the same arguments.
+
 ### Restart limits
 
 The `max_restarts` and `window` fields prevent infinite restart loops. If the actor exceeds the restart limit within the time window, the supervisor gives up and the actor is permanently stopped. This prevents a persistent bug from consuming all your resources.
@@ -83,6 +85,8 @@ The `BackoffConfig` controls the delay between restarts:
 
 For example, with `initial: 100ms`, `max: 30s`, `multiplier: 2.0`, restarts happen at 100ms, 200ms, 400ms, 800ms, ... up to 30s.
 
+Once the actor has run for a whole `window` without crashing, the delay starts over at `initial`. So an actor that crashes every ten minutes always comes back after 100ms.
+
 ## Actor factories
 
 The `ActorFactory` trait gives the supervisor a way to create fresh actor instances for restarts:
@@ -96,15 +100,24 @@ trait ActorFactory {
 
 The factory is called each time the supervisor needs a new instance. It can carry its own state if needed — for example, incrementing a generation counter or loading configuration from disk.
 
+## Stopping an actor that restarts
+
+`stop` ends a `Transient` actor for good. If the actor has just crashed and is waiting to restart, it won't, and the calls that were waiting for it fail.
+
+A `Permanent` actor comes back from a stop, and a stop during the delay doesn't change that. Only two things end it, its restart limit and another actor that takes its label.
+
+## Using a label again
+
+If you start an actor under a label that another actor on this node has, the new one replaces it. The old one stops, and its watchers are told. If it was waiting to restart, it won't.
+
 ## Interaction with the receptionist
 
-When a supervised actor restarts:
-1. The old actor instance is dropped.
-2. The supervisor creates a new instance via the factory.
+When a supervised actor crashes and restarts:
+1. The old actor instance is dropped and leaves the receptionist. Any actors watching it receive a termination notification.
+2. After the delay, the supervisor creates a new instance via the factory.
 3. The new instance is registered with the receptionist under the same label, and goes back into its [groups](./discovery.md#reception-keys-and-listings).
-4. Any actors watching the old instance receive a termination notification, but the label remains routable.
 
-This means endpoints held by other actors remain valid through restarts — messages sent during the brief restart window are queued in the supervisor's mailbox and delivered to the new instance.
+Endpoints that you already have keep working. Messages sent during the delay wait in the supervisor's mailbox, and the new instance gets them. You can't look the actor up during the delay, though.
 
 The actor is out of its groups until the new instance starts. A `WatchedListing` reports it as removed and then added again, and a `Listing` yields it a second time.
 

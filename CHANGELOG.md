@@ -7,6 +7,15 @@ Notes for v0.4.1 and earlier are on the [releases page](https://github.com/paxso
 ### Added
 
 - Python: `start_process(..., restart=True)` starts a new process when an actor's process dies. The label, the groups and the endpoints keep working on every node. The state is lost, and so is the call it was working on. murmer gives up if it dies again after 5 restarts in a row. See [Restarting an actor that crashed](https://paxsonsa.github.io/murmer-rs/python.html#restarting-an-actor-that-crashed) in the book. ([#99](https://github.com/paxsonsa/murmer-rs/pull/99))
+- Rust: `start_public_with_config` and `start_private_with_config` start a public or private actor with a restart policy. Before, every actor that could restart was internal.
+
+### Fixed
+
+All of these are in Rust.
+
+- If you started an actor with a label that another actor on the same node had, both disappeared from the registry. Now the new one replaces the old one. This also happened if the old one had crashed and was waiting to restart.
+- If you stopped an actor that had crashed and was waiting to restart, it came back anyway. Now it stays stopped, unless its policy is `Permanent`.
+- The delay before a restart never went back down, so an actor that crashes every ten minutes ended up waiting 30 seconds each time. Now the delay starts over once the actor has run for a whole `window` without crashing.
 
 ## 0.6.0
 

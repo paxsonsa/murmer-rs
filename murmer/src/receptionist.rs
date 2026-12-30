@@ -543,6 +543,9 @@ impl Receptionist {
     /// Start a local actor, register it, and return its typed endpoint.
     /// Uses `Temporary` restart policy (never restarts).
     ///
+    /// If another actor on this node has the label, the new one replaces it and
+    /// the old one stops.
+    ///
     /// # Examples
     ///
     /// ```rust,ignore

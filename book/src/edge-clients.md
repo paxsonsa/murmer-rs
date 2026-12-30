@@ -48,6 +48,8 @@ let metrics = system.start_private("node/metrics", MetricsCollector, state);
 | `Internal` (default) | ✗ | ✓ | ✓ |
 | `Private` | ✗ | ✗ | ✗ |
 
+To give a public or private actor a [restart policy](./supervision.md#configuration), use `start_public_with_config` or `start_private_with_config`.
+
 `Private` is a zero-overhead choice: the actor is never written to the OpLog, never serialized, and never sent over the wire. Use it for utility actors that are purely node-local implementation details — connection managers, per-node caches, local metrics collectors.
 
 Nodes check visibility on every call from another machine, so knowing an actor's label isn't enough to reach it. If a call is refused, the caller gets the same error as for an actor that doesn't exist, and the node logs a warning.
