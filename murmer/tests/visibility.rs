@@ -12,7 +12,10 @@ use murmer::cluster::net::Net;
 use murmer::cluster::remote::run_actor_stream_writer;
 use murmer::prelude::*;
 use murmer::receptionist::Visibility;
-use murmer::{Receptionist, ResponseRegistry, SimCluster};
+use murmer::{
+    ActorFactory, OpType, Receptionist, ResponseRegistry, RestartConfig, RestartPolicy, SimCluster,
+    VersionVector,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
@@ -27,11 +30,30 @@ impl Actor for Service {
 #[message(result = bool, remote = "visibility::Hello")]
 struct Hello;
 
+#[derive(Debug, Clone, Serialize, Deserialize, Message)]
+#[message(result = (), remote = "visibility::Crash")]
+struct Crash;
+
 #[handlers]
 impl Service {
     #[handler]
     fn hello(&self, _ctx: &ActorContext<Self>, _state: &mut (), _msg: Hello) -> bool {
         true
+    }
+
+    #[handler]
+    fn crash(&self, _ctx: &ActorContext<Self>, _state: &mut (), _msg: Crash) {
+        panic!("crash requested by the test");
+    }
+}
+
+struct ServiceFactory;
+
+impl ActorFactory for ServiceFactory {
+    type Actor = Service;
+
+    fn create(&mut self) -> (Service, ()) {
+        (Service, ())
     }
 }
 
@@ -87,4 +109,45 @@ fn a_member_can_call_everything_but_private_actors() {
         cluster.block_on(async move { own.send(Hello).await.map_err(|e| e.to_string()) }),
         Ok(true)
     );
+}
+
+#[test]
+fn an_actor_keeps_its_visibility_when_it_restarts() {
+    let mut cluster = SimCluster::builder(1).node("node-a").node("node-b").build();
+    cluster.mesh();
+    cluster.advance(Duration::from_secs(6));
+
+    let host = cluster.system("node-a").receptionist().clone();
+    let config = RestartConfig {
+        policy: RestartPolicy::Transient,
+        max_restarts: 1,
+        ..Default::default()
+    };
+    let public = host.start_public_with_config("svc/public", ServiceFactory, config.clone());
+    let private = host.start_private_with_config("svc/private", ServiceFactory, config);
+
+    // One restart each, and then they give up.
+    for _ in 0..2 {
+        assert_eq!(call(&mut cluster, "svc/public"), Ok(true));
+        assert!(call(&mut cluster, "svc/private").is_err());
+        assert!(host.has_entry("svc/private"));
+
+        for service in [&public, &private] {
+            let service = service.clone();
+            let _ = cluster.block_on(async move { service.send(Crash).await });
+        }
+        cluster.advance(Duration::from_secs(1));
+    }
+    assert!(!host.has_entry("svc/public"));
+    assert!(!host.has_entry("svc/private"));
+
+    // Edge clients heard about both lives of the public one. Nobody ever heard
+    // about the private one.
+    let for_edge_clients = host.public_ops_since(&VersionVector::new());
+    let registered = |op: &&murmer::Op| matches!(op.op_type, OpType::Register { .. });
+    assert_eq!(for_edge_clients.iter().filter(registered).count(), 2);
+    for op in host.oplog_snapshot() {
+        let (OpType::Register { label, .. } | OpType::Remove { label }) = op.op_type;
+        assert_eq!(label, "svc/public");
+    }
 }

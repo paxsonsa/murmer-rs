@@ -778,11 +778,70 @@ impl Receptionist {
     /// Like `start_with_policy`, the returned endpoint remains valid across restarts.
     /// When the restart limit is exceeded within the configured window, the actor
     /// terminates with `TerminationReason::RestartLimitExceeded` and watchers are notified.
+    ///
+    /// The delay before a restart grows each time. It starts over once the actor
+    /// has run for a whole `window` without crashing.
+    ///
+    /// The actor is [`Visibility::Internal`]. For the other two, use
+    /// [`start_public_with_config`](Self::start_public_with_config) and
+    /// [`start_private_with_config`](Self::start_private_with_config).
     pub fn start_with_config<F: ActorFactory>(
+        &self,
+        label: &str,
+        factory: F,
+        config: RestartConfig,
+    ) -> Endpoint<F::Actor> {
+        self.start_with_restarts(label, factory, config, Visibility::Internal)
+    }
+
+    /// Like [`start_with_config`](Self::start_with_config), for an actor that is
+    /// [`Visibility::Public`], so Edge clients can call it.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,ignore
+    /// let config = RestartConfig {
+    ///     policy: RestartPolicy::Transient,
+    ///     ..Default::default()
+    /// };
+    /// let ep = receptionist.start_public_with_config("api/users", UserServiceFactory, config);
+    /// ```
+    pub fn start_public_with_config<F: ActorFactory>(
+        &self,
+        label: &str,
+        factory: F,
+        config: RestartConfig,
+    ) -> Endpoint<F::Actor> {
+        self.start_with_restarts(label, factory, config, Visibility::Public)
+    }
+
+    /// Like [`start_with_config`](Self::start_with_config), for an actor that is
+    /// [`Visibility::Private`], so only this node can call it.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,ignore
+    /// let config = RestartConfig {
+    ///     policy: RestartPolicy::Transient,
+    ///     ..Default::default()
+    /// };
+    /// let ep = receptionist.start_private_with_config("node/cache", CacheFactory, config);
+    /// ```
+    pub fn start_private_with_config<F: ActorFactory>(
+        &self,
+        label: &str,
+        factory: F,
+        config: RestartConfig,
+    ) -> Endpoint<F::Actor> {
+        self.start_with_restarts(label, factory, config, Visibility::Private)
+    }
+
+    fn start_with_restarts<F: ActorFactory>(
         &self,
         label: &str,
         mut factory: F,
         config: RestartConfig,
+        visibility: Visibility,
     ) -> Endpoint<F::Actor> {
         // The two queues outlive a restart, so endpoints keep working.
         let (mailbox_tx, mut mailbox_rx) = mpsc::unbounded_channel();
@@ -791,7 +850,7 @@ impl Receptionist {
 
         let (mut actor, mut state) = factory.create();
         let (entry, mut life) =
-            self.new_life::<F::Actor>(label, Visibility::Internal, &mailbox_tx, &dispatch_tx);
+            self.new_life::<F::Actor>(label, visibility, &mailbox_tx, &dispatch_tx);
         let (valid, ticket) = oneshot::channel();
         let mut ticket = TicketHolder(ticket);
         self.register_local(
@@ -844,7 +903,7 @@ impl Receptionist {
                     // Re-register briefly so that removing it can fire watches.
                     let (entry, _) = receptionist.new_life::<F::Actor>(
                         &label,
-                        Visibility::Internal,
+                        visibility,
                         &mailbox_tx,
                         &dispatch_tx,
                     );
@@ -878,7 +937,7 @@ impl Receptionist {
                 let mut entry;
                 (entry, life) = receptionist.new_life::<F::Actor>(
                     &label,
-                    Visibility::Internal,
+                    visibility,
                     &mailbox_tx,
                     &dispatch_tx,
                 );

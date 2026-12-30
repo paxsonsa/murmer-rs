@@ -304,6 +304,50 @@ impl System {
             .start_with_config(label, factory, config)
     }
 
+    /// Like [`start_with_config`](Self::start_with_config), for a public actor.
+    /// See [`start_public`](Self::start_public).
+    ///
+    /// # Examples
+    ///
+    /// ```rust,ignore
+    /// let config = RestartConfig {
+    ///     policy: RestartPolicy::Transient,
+    ///     ..Default::default()
+    /// };
+    /// let ep = system.start_public_with_config("api/users", UserServiceFactory, config);
+    /// ```
+    pub fn start_public_with_config<F: ActorFactory>(
+        &self,
+        label: &str,
+        factory: F,
+        config: RestartConfig,
+    ) -> Endpoint<F::Actor> {
+        self.receptionist()
+            .start_public_with_config(label, factory, config)
+    }
+
+    /// Like [`start_with_config`](Self::start_with_config), for a private actor.
+    /// See [`start_private`](Self::start_private).
+    ///
+    /// # Examples
+    ///
+    /// ```rust,ignore
+    /// let config = RestartConfig {
+    ///     policy: RestartPolicy::Transient,
+    ///     ..Default::default()
+    /// };
+    /// let ep = system.start_private_with_config("node/cache", CacheFactory, config);
+    /// ```
+    pub fn start_private_with_config<F: ActorFactory>(
+        &self,
+        label: &str,
+        factory: F,
+        config: RestartConfig,
+    ) -> Endpoint<F::Actor> {
+        self.receptionist()
+            .start_private_with_config(label, factory, config)
+    }
+
     // =========================================================================
     // ACTOR LOOKUP & DISCOVERY
     // =========================================================================
