@@ -46,6 +46,8 @@ If you touched `book/`, run `mdbook build book`.
 
 The [determinism chapter](book/src/simulation-determinism.md) has the reasons.
 
+**Don't trust what other machines send.** Decode it with `decode_message` in `murmer/src/cluster/framing.rs`. bincode's standard settings have no memory limit, so a few bytes could crash the node. An edge client may only send the messages that `ControlMessage::allowed_from` lets through.
+
 **Errors and logs.** Define errors with `thiserror` and log with `tracing`. Fail early with a clear error. Don't hide a failure behind retries.
 
 **Prefer a sim test** for anything about clusters. `murmer/tests/sim_cluster.rs` has examples. Use `murmer-cluster-tests` when the test needs the real network.

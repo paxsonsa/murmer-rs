@@ -165,6 +165,12 @@ clusters and obvious noise from getting as far as the key-level authorization. S
 it to a real secret. Treat the allowlist as the layer that decides membership, and
 the cookie as the layer that scopes which cluster a node is trying to reach.
 
+A node sends its cookie to every node it dials. With mDNS discovery, that is any
+machine on the local network that announces your service name. So in `Open` mode,
+someone on that network can get your cookie by announcing a node of their own. Use
+an allowlist if you use mDNS on a network you don't control. The node checks the
+allowlist before it sends the cookie.
+
 ## Edge clients
 
 Edge clients (see [Edge Clients](./edge-clients.md)) generate a fresh ephemeral key

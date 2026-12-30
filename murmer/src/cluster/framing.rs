@@ -1,13 +1,30 @@
 use std::collections::HashMap;
 
+use bincode::config::{Configuration, Limit, LittleEndian, Varint};
 use bytes::{Buf, BufMut, BytesMut};
 use serde::{Deserialize, Serialize};
 
 use super::config::{NodeClass, NodeIdentity};
+use crate::receptionist::RemoteCaller;
 use crate::{Op, VersionVector};
 
 /// Maximum frame size (4 MB).
 const MAX_FRAME_SIZE: usize = 4 * 1024 * 1024;
+
+/// The most memory that decoding one frame may ask for.
+///
+/// bincode allocates a string's length before it reads the string. Without a
+/// limit, a few made-up bytes can ask for more memory than exists, and a failed
+/// allocation aborts the process. bincode counts integers at full size, so a
+/// `u128` that takes 1 byte in the frame counts as 16. Nothing grows more than
+/// that, so a frame we accept never hits this limit.
+const MAX_DECODED_SIZE: usize = 16 * MAX_FRAME_SIZE;
+
+/// The bincode format nodes speak, with a limit for decoding.
+pub type WireConfig = Configuration<LittleEndian, Varint, Limit<MAX_DECODED_SIZE>>;
+
+/// Decode everything that comes from another machine with this.
+pub const WIRE_CONFIG: WireConfig = bincode::config::standard().with_limit::<MAX_DECODED_SIZE>();
 
 /// Per-read scratch buffer size for the frame-read loops (handshake, control,
 /// response, and actor streams). One place so a tuning change is a single edit
@@ -53,6 +70,21 @@ pub enum ControlMessage {
         label: String,
         stopped_generation: u64,
     },
+}
+
+impl ControlMessage {
+    /// Whether to act on this message from `caller`.
+    ///
+    /// An edge client isn't a member. It can ask which public actors there are,
+    /// but it has no say in what runs here or who is in the cluster.
+    pub(crate) fn allowed_from(&self, caller: RemoteCaller) -> bool {
+        match caller {
+            RemoteCaller::Member => true,
+            RemoteCaller::EdgeClient => {
+                matches!(self, Self::RegistrySyncRequest(_) | Self::Ping | Self::Pong)
+            }
+        }
+    }
 }
 
 /// A request to spawn an actor on a remote node.
@@ -221,8 +253,8 @@ pub fn encode_message<T: Serialize>(msg: &T) -> Result<Vec<u8>, String> {
 
 /// Deserialize a value from a raw payload (no length prefix — already stripped).
 pub fn decode_message<T: for<'de> Deserialize<'de>>(data: &[u8]) -> Result<T, String> {
-    let (val, _): (T, _) = bincode::serde::decode_from_slice(data, bincode::config::standard())
-        .map_err(|e| e.to_string())?;
+    let (val, _): (T, _) =
+        bincode::serde::decode_from_slice(data, WIRE_CONFIG).map_err(|e| e.to_string())?;
     Ok(val)
 }
 
@@ -730,5 +762,38 @@ mod tests {
         assert_eq!(d2.call_id, 2);
         assert_eq!(d2.message_type, "c::D");
         assert_eq!(d2.payload, b"second");
+    }
+
+    /// A frame that says a string of `len` bytes follows, and then ends.
+    fn claims_a_string_of(prefix: &[u8], len: u64) -> Vec<u8> {
+        // 253 is bincode's marker for a full-size u64.
+        [prefix, &[253], &len.to_le_bytes()].concat()
+    }
+
+    #[test]
+    fn a_made_up_length_is_an_error_and_not_an_allocation() {
+        for len in [1 << 40, 1 << 62, u64::MAX] {
+            // A handshake starts with the node's name. This is read before we know
+            // who is connecting, and a failed allocation aborts the process.
+            let handshake = claims_a_string_of(&[0], len);
+            assert!(decode_message::<ControlMessage>(&handshake).is_err());
+
+            let stream_init = claims_a_string_of(&[], len);
+            assert!(decode_message::<StreamInit>(&stream_init).is_err());
+        }
+    }
+
+    #[test]
+    fn the_largest_frame_still_decodes() {
+        // The limit counts a small u128 as 16 bytes, but it is 1 on the wire. So
+        // this is the message that comes closest to the limit for its size.
+        let numbers = vec![1u128; MAX_FRAME_SIZE - 5];
+        let frame = encode_message(&numbers).unwrap();
+        assert_eq!(frame.len() - 4, MAX_FRAME_SIZE);
+        assert_eq!(decode_message::<Vec<u128>>(&frame[4..]).unwrap(), numbers);
+
+        let bytes = vec![7u8; MAX_FRAME_SIZE - 5];
+        let frame = encode_message(&bytes).unwrap();
+        assert_eq!(decode_message::<Vec<u8>>(&frame[4..]).unwrap(), bytes);
     }
 }

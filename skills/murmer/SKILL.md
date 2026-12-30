@@ -133,7 +133,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-A panic in a handler stops the actor, and by default it stays stopped. To restart it, use `system.start_with_policy(label, factory, RestartPolicy::Transient)`. The [supervision chapter](https://raw.githubusercontent.com/paxsonsa/murmer-rs/main/book/src/supervision.md) shows how to write the factory. The state starts over after a restart. For a public or private actor, use `start_public_with_config` or `start_private_with_config`, which need a murmer newer than 0.6.0.
+A panic in a handler stops the actor, and by default it stays stopped. To restart it, use `system.start_with_policy(label, factory, RestartPolicy::Transient)`. The [supervision chapter](https://raw.githubusercontent.com/paxsonsa/murmer-rs/main/book/src/supervision.md) shows how to write the factory. The state starts over after a restart. For a public or private actor, use `start_public_with_config` or `start_private_with_config`, which need a murmer newer than 0.6.1.
 
 ## Python
 
@@ -223,7 +223,7 @@ if __name__ == "__main__":  # the new process imports this file, so this line is
 
 Don't do that for actors that are quick or mostly wait. Each process costs about 16 MB, and calls to it take longer.
 
-If the process dies, the actor is gone. To get it back, pass `restart=True` to `start_process`. It needs a murmer newer than 0.6.0. The new process runs the constructor again with the same arguments, so load everything there and don't count on the old state. The call it was working on raises `murmer.ActorUnavailable`, and murmer doesn't run it again. The label, groups and endpoints keep working, and other calls wait for the new process. If it dies again after 5 restarts in a row, murmer gives up.
+If the process dies, the actor is gone. To get it back, pass `restart=True` to `start_process`. It needs a murmer newer than 0.6.1. The new process runs the constructor again with the same arguments, so load everything there and don't count on the old state. The call it was working on raises `murmer.ActorUnavailable`, and murmer doesn't run it again. The label, groups and endpoints keep working, and other calls wait for the new process. If it dies again after 5 restarts in a row, murmer gives up.
 
 To share work between actors, put them in a group. To find out when an actor stops, watch it. That's also how you replace one that `restart=True` can't bring back, like an actor on a node that died. Both need murmer 0.6.0 or newer.
 

@@ -42,6 +42,7 @@ use tokio_util::sync::CancellationToken;
 use super::config::{NodeClass, NodeIdentity};
 use super::error::ClusterError;
 use super::framing::{self, ControlMessage, FrameCodec};
+use crate::receptionist::RemoteCaller;
 
 /// Abstract, transport-neutral node identity.
 ///
@@ -255,7 +256,7 @@ pub async fn pump_frames(
             Some(n) => {
                 on_read(n);
                 codec.push_data(&buf[..n]);
-                while let Ok(Some(frame)) = codec.next_frame() {
+                while let Some(frame) = codec.next_frame()? {
                     if on_frame(frame).is_break() {
                         return Ok(());
                     }
@@ -268,10 +269,11 @@ pub async fn pump_frames(
 
 /// Background task: reads length-prefixed frames from a [`RecvHalf`] and sends
 /// them as `ControlMessage`s to the provided channel, tagged with `node_id`.
-pub async fn run_control_stream_reader(
+pub(crate) async fn run_control_stream_reader(
     mut recv: Box<dyn RecvHalf>,
     tx: mpsc::UnboundedSender<(String, ControlMessage)>,
     node_id: String,
+    caller: RemoteCaller,
     shutdown: CancellationToken,
 ) {
     let mut codec = FrameCodec::new();
@@ -280,6 +282,12 @@ pub async fn run_control_stream_reader(
         &mut codec,
         |_| {},
         |frame| match framing::decode_message::<ControlMessage>(&frame) {
+            Ok(msg) if !msg.allowed_from(caller) => {
+                tracing::warn!(
+                    "Closing the control stream of edge client {node_id}: only members can send that"
+                );
+                ControlFlow::Break(())
+            }
             Ok(msg) => {
                 if tx.send((node_id.clone(), msg)).is_ok() {
                     ControlFlow::Continue(())

@@ -18,6 +18,7 @@ use crate::instrument;
 use crate::runtime::Runtime as SeamRuntime;
 
 use super::config::NodeIdentity;
+use super::framing::{WIRE_CONFIG, WireConfig};
 
 // =============================================================================
 // CLUSTER EVENTS — observable state changes in the cluster
@@ -192,12 +193,8 @@ pub(crate) fn spawn_timer_manager(
 
 /// Wraps foca to provide SWIM-based cluster membership.
 pub struct ClusterMembership {
-    pub foca: Foca<
-        NodeIdentity,
-        BincodeCodec<bincode::config::Configuration>,
-        rand::rngs::StdRng,
-        foca::NoCustomBroadcast,
-    >,
+    pub foca:
+        Foca<NodeIdentity, BincodeCodec<WireConfig>, rand::rngs::StdRng, foca::NoCustomBroadcast>,
     pub event_tx: broadcast::Sender<ClusterEvent>,
 }
 
@@ -213,12 +210,7 @@ impl ClusterMembership {
     ) -> Self {
         let config = foca::Config::simple();
         let rng = rand::rngs::StdRng::seed_from_u64(foca_seed);
-        let foca = Foca::new(
-            identity,
-            config,
-            rng,
-            BincodeCodec(bincode::config::standard()),
-        );
+        let foca = Foca::new(identity, config, rng, BincodeCodec(WIRE_CONFIG));
 
         Self { foca, event_tx }
     }

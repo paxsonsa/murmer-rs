@@ -636,6 +636,11 @@ fn spawn_event_loop(
                         }
                         ControlMessage::Departure(ref identity) => {
                             let departing_id = identity.node_id_string();
+                            // A node can only say this about itself.
+                            if departing_id != node_id {
+                                tracing::warn!("{node_id} says that {departing_id} left, ignoring it");
+                                continue;
+                            }
                             tracing::info!("Node {departing_id} departing gracefully");
                             instrument::cluster_node_left();
                             let _ = event_tx.send(ClusterEvent::NodeLeft(identity.clone()));
@@ -901,6 +906,11 @@ async fn handle_new_connection(
 ) {
     let node_id = incoming.remote_identity.node_id_string();
     let is_edge_client = incoming.is_edge_client;
+    let caller = if is_edge_client {
+        RemoteCaller::EdgeClient
+    } else {
+        RemoteCaller::Member
+    };
 
     if is_edge_client {
         tracing::info!("Edge client connected: {node_id}");
@@ -936,21 +946,16 @@ async fn handle_new_connection(
         incoming.control_recv,
         control_in_tx.clone(),
         node_id.clone(),
+        caller,
         shutdown.clone(),
     )));
 
     // Spawn a task to accept additional bi streams from this connection.
-    // New streams are actor streams or control continuations. The boxed
-    // connection is *moved* into this task — the transport keeps its own handle
-    // in the connection pool, and `Box<dyn Connection>` isn't `Clone`.
-    let control_tx = control_in_tx.clone();
+    // They are all actor streams. The boxed connection is *moved* into this
+    // task — the transport keeps its own handle in the connection pool, and
+    // `Box<dyn Connection>` isn't `Clone`.
     let shutdown_clone = shutdown.clone();
     let conn = incoming.connection;
-    let caller = if is_edge_client {
-        RemoteCaller::EdgeClient
-    } else {
-        RemoteCaller::Member
-    };
     let nid = node_id.clone();
     let receptionist_for_streams = receptionist.clone();
     let accept_rt = Arc::clone(rt);
@@ -966,14 +971,12 @@ async fn handle_new_connection(
                         // which drives this accept loop's exit.
                         Some((send, recv)) => {
                             let receptionist_clone = receptionist_for_streams.clone();
-                            let ctrl_tx = control_tx.clone();
                             let nid2 = nid.clone();
                             accept_rt.spawn(Box::pin(async move {
                                 handle_incoming_stream(
                                     receptionist_clone,
                                     send,
                                     recv,
-                                    ctrl_tx,
                                     nid2,
                                     caller,
                                 ).await;
@@ -998,19 +1001,15 @@ async fn handle_new_connection(
 }
 
 // =============================================================================
-// STREAM DISPATCH — determines if an incoming stream is control or actor
+// STREAM DISPATCH — calls to local actors from other machines
 // =============================================================================
 
-/// Reads the first frame from an incoming bidirectional stream to determine
-/// whether it's a control message or an actor stream (StreamInit).
-///
-/// We use a simple heuristic: try to decode as both. StreamInit is small and
-/// distinctive, while ControlMessages have different structure.
+/// Serves one actor stream. Its first frame is a `StreamInit` with the label of
+/// the actor to call. Control messages only come over the handshake's stream.
 async fn handle_incoming_stream(
     receptionist: Receptionist,
     send: Box<dyn net::SendHalf>,
     mut recv: Box<dyn net::RecvHalf>,
-    control_tx: mpsc::UnboundedSender<(String, ControlMessage)>,
     node_id: String,
     caller: RemoteCaller,
 ) {
@@ -1022,32 +1021,34 @@ async fn handle_incoming_stream(
         match recv.read(&mut buf).await {
             Ok(Some(n)) => {
                 codec.push_data(&buf[..n]);
-                if let Ok(Some(frame)) = codec.next_frame() {
-                    break frame;
+                match codec.next_frame() {
+                    Ok(Some(frame)) => break frame,
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::warn!("Closing a stream from {node_id}: {e}");
+                        return;
+                    }
                 }
             }
             Ok(None) | Err(_) => return,
         }
     };
 
-    // Try StreamInit first (actor stream)
-    if let Ok(init) = framing::decode_message::<framing::StreamInit>(&first_frame) {
-        tracing::debug!("Incoming actor stream for: {}", init.actor_label);
-        // Reconstruct the state: the first frame was StreamInit, now we need
-        // to continue reading invocations. We'll create a wrapper that
-        // delegates to handle_actor_stream but the StreamInit is already consumed.
-        handle_actor_stream_after_init(receptionist, send, recv, codec, &init.actor_label, caller)
+    match framing::decode_message::<framing::StreamInit>(&first_frame) {
+        Ok(init) => {
+            tracing::debug!("Incoming actor stream for: {}", init.actor_label);
+            // The codec may already hold the start of the first invocation.
+            handle_actor_stream_after_init(
+                receptionist,
+                send,
+                recv,
+                codec,
+                &init.actor_label,
+                caller,
+            )
             .await;
-        return;
-    }
-
-    // Otherwise, treat as control message
-    if let Ok(msg) = framing::decode_message::<ControlMessage>(&first_frame) {
-        let _ = control_tx.send((node_id.clone(), msg));
-        // Continue reading control messages from this stream
-        net::run_control_stream_reader(recv, control_tx, node_id, CancellationToken::new()).await;
-    } else {
-        tracing::warn!("Could not decode first frame from {node_id}");
+        }
+        Err(e) => tracing::warn!("Closing a stream from {node_id}: bad first frame: {e}"),
     }
 }
 
@@ -1075,24 +1076,25 @@ async fn handle_actor_stream_after_init(
 
     let mut buf = vec![0u8; framing::FRAME_READ_BUF];
 
-    // Process any frames already buffered in the codec from the initial read
-    while let Ok(Some(frame)) = codec.next_frame() {
-        if !dispatch_and_respond(&dispatch_tx, &mut send, &frame, actor_label).await {
-            return;
-        }
-    }
-
-    // Continue reading
     loop {
-        match recv.read(&mut buf).await {
-            Ok(Some(n)) => {
-                codec.push_data(&buf[..n]);
-                while let Ok(Some(frame)) = codec.next_frame() {
+        // The initial read may have left some frames in the codec already.
+        loop {
+            match codec.next_frame() {
+                Ok(Some(frame)) => {
                     if !dispatch_and_respond(&dispatch_tx, &mut send, &frame, actor_label).await {
                         return;
                     }
                 }
+                Ok(None) => break,
+                Err(e) => {
+                    tracing::warn!("Closing the actor stream for {actor_label}: {e}");
+                    return;
+                }
             }
+        }
+
+        match recv.read(&mut buf).await {
+            Ok(Some(n)) => codec.push_data(&buf[..n]),
             Ok(None) => break,
             Err(e) => {
                 tracing::warn!("Actor stream read error for {actor_label}: {e}");

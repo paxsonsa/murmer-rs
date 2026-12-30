@@ -876,20 +876,14 @@ pub fn serve(
 ) {
     let rt = runtime.clone();
     runtime.spawn(Box::pin(async move {
-        // Actor streams never touch the control channel; a throwaway sink
-        // satisfies handle_incoming_stream's signature (a stray ControlMessage
-        // would route here, but Phase 1 sends none).
-        let (ctrl_tx, _ctrl_rx) = mpsc::unbounded_channel::<(String, ControlMessage)>();
         while let Some((send, recv)) = accept_rx.recv().await {
             let receptionist = receptionist.clone();
-            let ctrl_tx = ctrl_tx.clone();
             let peer_key = peer_key.clone();
             rt.spawn(Box::pin(async move {
                 crate::cluster::handle_incoming_stream(
                     receptionist,
                     send,
                     recv,
-                    ctrl_tx,
                     peer_key,
                     crate::receptionist::RemoteCaller::Member,
                 )
