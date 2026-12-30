@@ -25,6 +25,7 @@ use serde::de::DeserializeOwned;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::actor::{Actor, AsyncHandler, Handler, Message, RemoteMessage};
+use crate::cluster::framing::decode_message;
 use crate::instrument;
 use crate::wire::{
     AsyncTypedEnvelope, EnvelopeProxy, ForwardedEnvelope, RemoteInvocation, ReplySender,
@@ -209,12 +210,10 @@ impl<A: Actor + 'static> Endpoint<A> {
                     instrument::send_error(actor_type, "remote_error");
                     SendError::RemoteError(e)
                 })?;
-                let (result, _): (M::Result, _) =
-                    bincode::serde::decode_from_slice(&result_bytes, bincode::config::standard())
-                        .map_err(|e| {
-                        instrument::send_error(actor_type, "deserialization_failed");
-                        SendError::DeserializationFailed(e.to_string())
-                    })?;
+                let result: M::Result = decode_message(&result_bytes).map_err(|e| {
+                    instrument::send_error(actor_type, "deserialization_failed");
+                    SendError::DeserializationFailed(e)
+                })?;
 
                 #[cfg(feature = "monitor")]
                 instrument::remote_roundtrip_duration(actor_type, start.elapsed());
@@ -299,12 +298,10 @@ impl<A: Actor + 'static> Endpoint<A> {
                     instrument::send_error(actor_type, "remote_error");
                     SendError::RemoteError(e)
                 })?;
-                let (result, _): (M::Result, _) =
-                    bincode::serde::decode_from_slice(&result_bytes, bincode::config::standard())
-                        .map_err(|e| {
-                        instrument::send_error(actor_type, "deserialization_failed");
-                        SendError::DeserializationFailed(e.to_string())
-                    })?;
+                let result: M::Result = decode_message(&result_bytes).map_err(|e| {
+                    instrument::send_error(actor_type, "deserialization_failed");
+                    SendError::DeserializationFailed(e)
+                })?;
 
                 #[cfg(feature = "monitor")]
                 instrument::remote_roundtrip_duration(actor_type, start.elapsed());

@@ -41,6 +41,7 @@ use serde::de::DeserializeOwned;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::actor::DispatchError;
+use crate::cluster::framing::decode_message;
 use crate::instrument;
 use crate::wire::{DispatchRequest, RemoteInvocation, ResponseRegistry, SendError, next_call_id};
 
@@ -334,9 +335,7 @@ pub fn decode<M: DeserializeOwned>(message_type: &str, payload: &[u8]) -> Result
     let message = if handler_name(message_type).is_some() {
         from_msgpack(payload)
     } else {
-        bincode::serde::decode_from_slice(payload, bincode::config::standard())
-            .map(|(message, _)| message)
-            .map_err(|e| e.to_string())
+        decode_message(payload)
     };
     message.map_err(DispatchError::DeserializeFailed)
 }

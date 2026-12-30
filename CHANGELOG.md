@@ -17,6 +17,24 @@ All of these are in Rust.
 - If you stopped an actor that had crashed and was waiting to restart, it came back anyway. Now it stays stopped, unless its policy is `Permanent`. ([#100](https://github.com/paxsonsa/murmer-rs/pull/100))
 - The delay before a restart never went back down, so an actor that crashes every ten minutes ended up waiting 30 seconds each time. Now the delay starts over once the actor has run for a whole `window` without crashing. ([#100](https://github.com/paxsonsa/murmer-rs/pull/100))
 
+## 0.6.1
+
+These are security fixes, so update every node. The first bug matters most, because using it only takes a network connection to a node.
+
+### Upgrading
+
+- You can upgrade from 0.6.0 one node at a time.
+- Two internal parts of the Rust API changed. `run_control_stream_reader` is private now, and `ClusterMembership.foca` has a different type.
+
+### Security
+
+- Anyone who could reach a node's port could crash it, even without the cookie. A message of about 10 bytes could claim to hold an exabyte of text, and the node tried to allocate that much. Nodes now limit how much memory a message can ask for. If you use an allowlist, only peers on the list could do this.
+- An edge client could send commands that are meant for cluster members. It could stop your actors, start new ones and disconnect other nodes. Now it can only ask which public actors there are.
+- A node could tell the others that a different node had left, and they disconnected it. Now a node can only say that about itself.
+- If you removed more than 64 peers from the allowlist at once, some of them could stay connected.
+- A node kept collecting data after a peer announced a message over the 4 MB limit, until it ran out of memory. Now it closes the stream, and calls waiting on that stream fail.
+- A peer that connected but never finished the handshake could stay connected forever. Now it has 10 seconds.
+
 ## 0.6.0
 
 Rust and Python actors can now call each other. Python also gets groups, and its actors can watch other actors.

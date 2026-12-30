@@ -12,10 +12,10 @@ resolver = "2"
 exclude = ["murmer-py"]
 
 [workspace.dependencies]
-murmer = { path = "murmer", version = "0.6.0" }
+murmer = { path = "murmer", version = "0.6.1" }
 # The code the macros write uses hidden parts of murmer, so the two have to be
 # the same version.
-murmer-macros = { path = "murmer-macros", version = "=0.6.0" }
+murmer-macros = { path = "murmer-macros", version = "=0.6.1" }
 bincode = { version = "2.0.1", features = ["serde"] }
 rmp = "0.8"
 rmp-serde = "1.3"
@@ -30,7 +30,7 @@ metrics = "0.24"
 metrics-exporter-prometheus = "0.18"
 
 [workspace.package]
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 authors = ["Andrew Paxson"]
 keywords = ["actor", "distributed", "actor-model", "async"]

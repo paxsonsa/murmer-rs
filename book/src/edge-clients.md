@@ -54,6 +54,8 @@ To give a public or private actor a [restart policy](./supervision.md#configurat
 
 Nodes check visibility on every call from another machine, so knowing an actor's label isn't enough to reach it. If a call is refused, the caller gets the same error as for an actor that doesn't exist, and the node logs a warning.
 
+An edge client also can't start or stop actors, or change who is in the cluster. If it tries, the node logs a warning and stops reading its messages.
+
 > A client tells the node that it's an edge client when it connects, and the node
 > believes it. Someone with your cookie, and an allowed key if you use an allowlist,
 > could connect as a full member and call `Internal` actors. They still couldn't call
