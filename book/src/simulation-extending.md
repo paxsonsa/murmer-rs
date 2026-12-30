@@ -115,8 +115,7 @@ Two things to know. The hook fires for every actor terminating on that node,
 including murmer's internal ones, so filter on the label you are handed. And it
 is a fault seam, not a place to do work: it runs on the supervisor's task and it
 holds the registry entry for as long as it stays pending, so a hook that never
-completes leaks the entry. It does not fire on the restart-limit-exceeded path,
-where the receptionist deregisters directly instead of through a supervisor exit.
+completes leaks the entry.
 
 ## The shape of a Layer-3 add-on
 
