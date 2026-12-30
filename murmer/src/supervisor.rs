@@ -28,7 +28,8 @@ use tokio::sync::{mpsc, oneshot};
 use crate::actor::{Actor, ActorContext, RemoteDispatch};
 use crate::instrument;
 use crate::lifecycle::{RestartPolicy, SystemSignal, TerminationReason};
-use crate::wire::{DispatchRequest, EnvelopeProxy, RemoteResponse};
+use crate::untyped::handler_name;
+use crate::wire::{DispatchRequest, EncodedCall, EnvelopeProxy, ReplyToken};
 
 /// Consecutive local mailbox messages processed before the dispatch channel
 /// gets one priority check. `select!`'s `biased` polling means a saturated
@@ -192,35 +193,45 @@ where
     #[cfg(feature = "monitor")]
     let start = std::time::Instant::now(); // determinism-gate: allow — monitor instrumentation (measurement, not control flow)
 
-    let fut = actor.dispatch_remote(
-        ctx,
-        state,
-        &request.invocation.message_type,
-        &request.invocation.payload,
-    );
+    let DispatchRequest {
+        invocation,
+        respond_to,
+    } = request;
+    *ctx.reply_token.lock().unwrap() = Some(ReplyToken::Encoded {
+        call: EncodedCall {
+            call_id: invocation.call_id,
+            by_name: handler_name(&invocation.message_type).is_some(),
+            respond_to,
+        },
+        encode: None,
+    });
+
+    let fut = actor.dispatch_remote(ctx, state, &invocation.message_type, &invocation.payload);
     let result = AssertUnwindSafe(fut).catch_unwind().await;
+
+    let unclaimed = match ctx.reply_token.lock().unwrap().take() {
+        Some(ReplyToken::Encoded { call, .. }) => Some(call),
+        // The handler took over the reply.
+        _ => None,
+    };
     match result {
         Ok(dispatch_result) => {
             instrument::message_processed(actor_type);
             #[cfg(feature = "monitor")]
             instrument::message_processing_duration(actor_type, start.elapsed());
 
-            let response = RemoteResponse {
-                call_id: request.invocation.call_id,
-                result: dispatch_result.map_err(|e| e.to_string()),
-            };
-            let _ = request.respond_to.send(response);
+            if let Some(call) = unclaimed {
+                call.respond(dispatch_result.map_err(|e| e.to_string()));
+            }
             false
         }
         Err(panic_info) => {
             instrument::message_failed(actor_type);
             let msg = extract_panic_message(&panic_info);
             // Send error response before breaking
-            let response = RemoteResponse {
-                call_id: request.invocation.call_id,
-                result: Err(format!("actor panicked: {msg}")),
-            };
-            let _ = request.respond_to.send(response);
+            if let Some(call) = unclaimed {
+                call.respond(Err(format!("actor panicked: {msg}")));
+            }
             *exit_reason.lock().unwrap() = TerminationReason::Panicked(msg);
             true
         }
@@ -253,7 +264,7 @@ mod tests {
 
     use crate::actor::{DispatchError, Handler, Message};
     use crate::receptionist::Receptionist;
-    use crate::wire::{RemoteInvocation, TypedEnvelope};
+    use crate::wire::{RemoteInvocation, RemoteResponse, TypedEnvelope};
 
     struct FloodActor;
 
@@ -333,15 +344,15 @@ mod tests {
         }
         let (resp_tx, mut resp_rx) = oneshot::channel::<RemoteResponse>();
         dispatch_tx
-            .send(DispatchRequest {
-                invocation: RemoteInvocation {
+            .send(DispatchRequest::new(
+                RemoteInvocation {
                     call_id: 1,
                     actor_label: "flood/test".to_string(),
                     message_type: "test::Snapshot".to_string(),
                     payload: Vec::new(),
                 },
-                respond_to: resp_tx,
-            })
+                resp_tx,
+            ))
             .unwrap();
         // Stop is only seen once the mailbox and dispatch arms are pending,
         // so it cleanly ends the supervisor after everything drains.

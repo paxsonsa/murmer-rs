@@ -48,6 +48,8 @@ use crate::wire::{DispatchRequest, RemoteInvocation, ResponseRegistry, SendError
 /// Starts the message type of a call by name. A `TYPE_ID` is a Rust path, so it
 /// can't start with this.
 const BY_NAME: char = '@';
+/// The message type of some call by name, for code that only needs the format.
+pub(crate) const ANY_BY_NAME: &str = "@";
 
 /// The first byte of a reply: the handler returned this value.
 const VALUE: u8 = 0;
@@ -193,10 +195,7 @@ impl UntypedEndpoint {
         match &self.route {
             Route::Local { dispatch_tx } => {
                 instrument::send_local(&self.actor_type);
-                let request = DispatchRequest {
-                    invocation,
-                    respond_to,
-                };
+                let request = DispatchRequest::new(invocation, respond_to);
                 dispatch_tx
                     .send(request)
                     .map_err(|_| SendError::MailboxClosed)?;

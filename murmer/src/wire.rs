@@ -20,6 +20,7 @@
 //! dispatch. A `TypedEnvelope<M>` wraps the concrete message and a oneshot
 //! channel for the response, then erases the message type behind `dyn EnvelopeProxy<A>`.
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -29,8 +30,9 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
-use crate::actor::{Actor, ActorContext, AsyncHandler, Handler, Message};
+use crate::actor::{Actor, ActorContext, AsyncHandler, DispatchError, Handler, Message};
 use crate::instrument;
+use crate::untyped::ANY_BY_NAME;
 
 // =============================================================================
 // WIRE TYPES
@@ -98,16 +100,34 @@ impl RemoteResponse {
 ///
 /// ```rust,ignore
 /// let (tx, rx) = oneshot::channel();
-/// let request = DispatchRequest {
-///     invocation: remote_invocation,
-///     respond_to: tx,
-/// };
+/// let request = DispatchRequest::new(remote_invocation, tx);
 /// dispatch_channel.send(request).ok();
 /// let response = rx.await?;
 /// ```
 pub struct DispatchRequest {
     pub invocation: RemoteInvocation,
-    pub respond_to: oneshot::Sender<RemoteResponse>,
+    pub(crate) respond_to: RespondTo,
+}
+
+impl DispatchRequest {
+    pub fn new(invocation: RemoteInvocation, respond_to: oneshot::Sender<RemoteResponse>) -> Self {
+        Self {
+            invocation,
+            respond_to: RespondTo::Caller(respond_to),
+        }
+    }
+}
+
+pub(crate) enum RespondTo {
+    Caller(oneshot::Sender<RemoteResponse>),
+    /// A stream that holds back its next call until it hears about this one.
+    Stream(oneshot::Sender<StreamResponse>),
+}
+
+pub(crate) enum StreamResponse {
+    Now(RemoteResponse),
+    /// The handler took over the reply. The stream can go on with its next call.
+    Later(oneshot::Receiver<RemoteResponse>),
 }
 
 // =============================================================================
@@ -157,18 +177,16 @@ pub enum SendError {
 
 /// A shared, consumable reply channel for reply control.
 ///
-/// Wraps a `oneshot::Sender` in `Arc<Mutex<Option<...>>>` so both the
-/// envelope (auto-reply after handler returns) and the handler (via
-/// [`ActorContext::reply`] or [`ActorContext::reply_sender`]) can access it.
-/// Taking from the `Option` ensures exactly-once delivery.
+/// Get one from [`ActorContext::reply_sender`]. It works the same for a caller on
+/// another node. If every clone is dropped without sending, the caller gets
+/// [`SendError::ResponseDropped`].
 ///
 /// # Examples
 ///
 /// ```rust,ignore
-/// // Used internally by the envelope system, but accessible via ctx.reply_sender()
 /// impl AsyncHandler<LongRunning> for MyActor {
 ///     async fn handle(&self, ctx: &ActorContext<Self>, state: &mut MyState, msg: LongRunning) -> String {
-///         let sender = ctx.reply_sender::<String>().unwrap();
+///         let sender = ctx.reply_sender::<String>();
 ///         ctx.spawn(async move {
 ///             let result = do_expensive_work().await;
 ///             sender.send(result);  // reply from a background task
@@ -178,7 +196,70 @@ pub enum SendError {
 /// }
 /// ```
 pub struct ReplySender<R: Send + 'static> {
-    inner: Arc<Mutex<Option<oneshot::Sender<R>>>>,
+    /// Shared by the envelope, which replies when the handler returns, and the
+    /// handler. Whoever takes it first is the one who replies.
+    inner: Arc<Mutex<Option<ReplyTo<R>>>>,
+}
+
+enum ReplyTo<R> {
+    /// A typed call on the same node.
+    Value(oneshot::Sender<R>),
+    /// A call that came in as bytes.
+    Bytes(EncodedCall, EncodeReply<R>),
+}
+
+/// Encodes a reply. The text is a message type, which decides the format.
+pub(crate) type EncodeReply<R> = fn(&R, &str) -> Result<Vec<u8>, DispatchError>;
+
+/// A call that wants its reply encoded.
+pub(crate) struct EncodedCall {
+    pub(crate) call_id: u64,
+    pub(crate) by_name: bool,
+    pub(crate) respond_to: RespondTo,
+}
+
+impl EncodedCall {
+    /// Returns whether a value was sent and someone was still waiting for it.
+    pub(crate) fn respond(self, result: Result<Vec<u8>, String>) -> bool {
+        let is_value = result.is_ok();
+        let response = RemoteResponse {
+            call_id: self.call_id,
+            result,
+        };
+        let sent = match self.respond_to {
+            RespondTo::Caller(caller) => caller.send(response).is_ok(),
+            RespondTo::Stream(stream) => stream.send(StreamResponse::Now(response)).is_ok(),
+        };
+        sent && is_value
+    }
+
+    /// Don't hold up the stream's next call until this one has its response.
+    fn respond_later(self) -> Self {
+        let RespondTo::Stream(stream) = self.respond_to else {
+            return self;
+        };
+        let (respond_to, response) = oneshot::channel();
+        // If the stream is gone, `respond` finds out.
+        let _ = stream.send(StreamResponse::Later(response));
+        Self {
+            respond_to: RespondTo::Caller(respond_to),
+            ..self
+        }
+    }
+}
+
+/// The reply that the current message still needs. [`ActorContext`] holds it while
+/// the handler runs.
+pub(crate) enum ReplyToken {
+    /// A `ReplySender<R>`.
+    Typed(Box<dyn Any + Send>),
+    /// Turns into a `ReplySender<R>` when the handler asks for one. `encode` is an
+    /// `EncodeReply<R>`. It's `None` if the actor's `RemoteDispatch` doesn't come
+    /// from `#[handlers]`.
+    Encoded {
+        call: EncodedCall,
+        encode: Option<&'static (dyn Any + Send + Sync)>,
+    },
 }
 
 impl<R: Send + 'static> Clone for ReplySender<R> {
@@ -192,19 +273,47 @@ impl<R: Send + 'static> Clone for ReplySender<R> {
 impl<R: Send + 'static> ReplySender<R> {
     /// Create a new ReplySender from a oneshot::Sender.
     pub fn new(sender: oneshot::Sender<R>) -> Self {
+        Self::to(ReplyTo::Value(sender))
+    }
+
+    pub(crate) fn encoded(call: EncodedCall, encode: EncodeReply<R>) -> Self {
+        Self::to(ReplyTo::Bytes(call, encode))
+    }
+
+    fn to(reply_to: ReplyTo<R>) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(Some(sender))),
+            inner: Arc::new(Mutex::new(Some(reply_to))),
         }
     }
 
     /// Send a reply, consuming the channel. Returns true if the reply was sent.
     /// Returns false if the channel was already consumed or the receiver dropped.
+    ///
+    /// If the caller is on another node, true only means that the reply is on its
+    /// way. The connection can still break.
     pub fn send(&self, value: R) -> bool {
-        if let Some(sender) = self.inner.lock().unwrap().take() {
-            sender.send(value).is_ok()
-        } else {
-            false
+        // Encoding runs the user's code, so let go of the lock first.
+        let reply_to = self.inner.lock().unwrap().take();
+        match reply_to {
+            Some(ReplyTo::Value(sender)) => sender.send(value).is_ok(),
+            Some(ReplyTo::Bytes(call, encode)) => {
+                let message_type = if call.by_name { ANY_BY_NAME } else { "" };
+                let result = encode(&value, message_type);
+                call.respond(result.map_err(|e| e.to_string()))
+            }
+            None => false,
         }
+    }
+
+    /// For a handler that replies some other time. See [`EncodedCall::respond_later`].
+    pub(crate) fn later(self) -> Self {
+        let mut reply_to = self.inner.lock().unwrap();
+        *reply_to = reply_to.take().map(|reply_to| match reply_to {
+            ReplyTo::Bytes(call, encode) => ReplyTo::Bytes(call.respond_later(), encode),
+            local => local,
+        });
+        drop(reply_to);
+        self
     }
 
     /// Check if the reply has already been sent.
@@ -261,7 +370,7 @@ where
             let reply = ReplySender::new(self.respond_to);
 
             // Inject the reply token so ctx.reply() / ctx.forward() can use it
-            *ctx.reply_token.lock().unwrap() = Some(Box::new(reply.clone()));
+            *ctx.reply_token.lock().unwrap() = Some(ReplyToken::Typed(Box::new(reply.clone())));
 
             let result = actor.handle(ctx, state, self.message);
 
@@ -298,7 +407,7 @@ where
             let reply = ReplySender::new(self.respond_to);
 
             // Inject the reply token so ctx.reply() / ctx.forward() can use it
-            *ctx.reply_token.lock().unwrap() = Some(Box::new(reply.clone()));
+            *ctx.reply_token.lock().unwrap() = Some(ReplyToken::Typed(Box::new(reply.clone())));
 
             let result = actor.handle(ctx, state, self.message).await;
 
@@ -332,7 +441,8 @@ where
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
             // Same reply-token injection as TypedEnvelope
-            *ctx.reply_token.lock().unwrap() = Some(Box::new(self.reply_sender.clone()));
+            *ctx.reply_token.lock().unwrap() =
+                Some(ReplyToken::Typed(Box::new(self.reply_sender.clone())));
 
             let result = actor.handle(ctx, state, self.message);
 

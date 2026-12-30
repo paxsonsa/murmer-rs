@@ -16,15 +16,16 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::instrument;
+use crate::node::OpenCalls;
 use crate::receptionist::RemoteCaller;
 use crate::runtime::{Runtime, TokioRuntime};
 use crate::{
-    Actor, DispatchRequest, Endpoint, Listing, ReceptionKey, Receptionist, ReceptionistConfig,
-    RemoteDispatch, RemoteInvocation, RemoteResponse,
+    Actor, Endpoint, Listing, ReceptionKey, Receptionist, ReceptionistConfig, RemoteDispatch,
+    RemoteInvocation,
 };
 
 use config::{ClusterConfig, NodeClass, NodeIdentity};
@@ -1075,17 +1076,36 @@ async fn handle_actor_stream_after_init(
     };
 
     let mut buf = vec![0u8; framing::FRAME_READ_BUF];
+    let mut calls = OpenCalls::default();
 
     loop {
         // The initial read may have left some frames in the codec already.
-        loop {
+        if calls.is_ready() {
             match codec.next_frame() {
                 Ok(Some(frame)) => {
-                    if !dispatch_and_respond(&dispatch_tx, &mut send, &frame, actor_label).await {
+                    // Keep the stream for the replies that are still to come.
+                    if dispatch_tx.is_closed() && calls.is_empty() {
+                        tracing::warn!("Dispatch channel closed for {actor_label}");
                         return;
                     }
+                    match framing::decode_invocation_frame(&frame) {
+                        Ok(decoded) => calls.start(
+                            &dispatch_tx,
+                            RemoteInvocation {
+                                call_id: decoded.call_id,
+                                actor_label: actor_label.to_string(),
+                                message_type: decoded.message_type.to_string(),
+                                payload: decoded.payload.to_vec(),
+                            },
+                        ),
+                        // Skip this frame but keep the stream open.
+                        Err(e) => {
+                            tracing::warn!("Failed to decode invocation for {actor_label}: {e}");
+                        }
+                    }
+                    continue;
                 }
-                Ok(None) => break,
+                Ok(None) => {}
                 Err(e) => {
                     tracing::warn!("Closing the actor stream for {actor_label}: {e}");
                     return;
@@ -1093,62 +1113,27 @@ async fn handle_actor_stream_after_init(
             }
         }
 
-        match recv.read(&mut buf).await {
-            Ok(Some(n)) => codec.push_data(&buf[..n]),
-            Ok(None) => break,
-            Err(e) => {
-                tracing::warn!("Actor stream read error for {actor_label}: {e}");
-                break;
+        tokio::select! {
+            // Deterministic branch priority, see supervisor.rs.
+            biased;
+            response = calls.next() => {
+                let Some(response) = response else { continue };
+                let frame = framing::encode_response_frame(response.call_id, &response.result);
+                if let Err(e) = send.write_all(&frame).await {
+                    tracing::warn!("Failed to send response for {actor_label}: {e}");
+                    return;
+                }
+            }
+            read = recv.read(&mut buf), if calls.is_ready() => match read {
+                Ok(Some(n)) => codec.push_data(&buf[..n]),
+                Ok(None) => return,
+                Err(e) => {
+                    tracing::warn!("Actor stream read error for {actor_label}: {e}");
+                    return;
+                }
             }
         }
     }
-}
-
-/// Decode an invocation frame (lean wire format), dispatch it, await the
-/// response, and write it back. Returns false if the stream should be closed.
-async fn dispatch_and_respond(
-    dispatch_tx: &mpsc::UnboundedSender<DispatchRequest>,
-    send: &mut Box<dyn net::SendHalf>,
-    frame: &[u8],
-    actor_label: &str,
-) -> bool {
-    let decoded = match framing::decode_invocation_frame(frame) {
-        Ok(d) => d,
-        Err(e) => {
-            tracing::warn!("Failed to decode invocation for {actor_label}: {e}");
-            return true; // skip this frame but keep stream open
-        }
-    };
-
-    let (resp_tx, resp_rx) = oneshot::channel();
-    let request = DispatchRequest {
-        invocation: RemoteInvocation {
-            call_id: decoded.call_id,
-            actor_label: actor_label.to_string(),
-            message_type: decoded.message_type.to_string(),
-            payload: decoded.payload.to_vec(),
-        },
-        respond_to: resp_tx,
-    };
-
-    if dispatch_tx.send(request).is_err() {
-        tracing::warn!("Dispatch channel closed for {actor_label}");
-        return false;
-    }
-
-    let response = resp_rx.await.unwrap_or_else(|_| {
-        // The actor ended before it got to this call. Tell the caller, or it would
-        // wait forever. Keep stream open — actor may have been restarted
-        tracing::warn!("Response channel dropped for {actor_label}");
-        RemoteResponse::dropped(decoded.call_id)
-    });
-    let frame = framing::encode_response_frame(response.call_id, &response.result);
-    if let Err(e) = send.write_all(&frame).await {
-        tracing::warn!("Failed to send response for {actor_label}: {e}");
-        return false;
-    }
-
-    true
 }
 
 // =============================================================================

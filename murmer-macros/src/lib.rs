@@ -461,6 +461,14 @@ pub fn handlers(_attr: TokenStream, item: TokenStream) -> TokenStream {
         quote! {
             <#msg_type as murmer::RemoteMessage>::TYPE_ID | #by_name => {
                 let msg: #msg_type = murmer::untyped::decode(message_type, payload)?;
+                ctx.encode_replies_with(const {
+                    &((|value, message_type| {
+                        (&murmer::untyped::Returned(value)).encode(message_type)
+                    }) as fn(
+                        &<#msg_type as murmer::Message>::Result,
+                        &str,
+                    ) -> Result<Vec<u8>, murmer::DispatchError>)
+                });
                 let result = #handler_call;
                 (&murmer::untyped::Returned(&result)).encode(message_type)
             }
