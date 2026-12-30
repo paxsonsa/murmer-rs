@@ -13,8 +13,8 @@ Notes for v0.4.1 and earlier are on the [releases page](https://github.com/paxso
 
 The first one is for Rust and Python. The rest are only in Rust.
 
-- A call could wait forever if its actor ended before it got to it. That happened to a call from another node when the actor crashed. On the same node it was rare, because the call had to arrive just as the actor stopped. Now the call fails, and in Python it raises `ActorUnavailable`. The node that runs the actor needs this version.
-- When a restart policy gives up on an actor, its watchers on the same node now get `RestartLimitExceeded`, like the docs say. They used to get another `Panicked`. Watchers on other nodes still get `Stopped`.
+- A call could wait forever if its actor ended before it got to it. That happened to a call from another node when the actor crashed. On the same node it was rare, because the call had to arrive just as the actor stopped. Now the call fails, and in Python it raises `ActorUnavailable`. The node that runs the actor needs this version. ([#102](https://github.com/paxsonsa/murmer-rs/pull/102))
+- When a restart policy gives up on an actor, its watchers on the same node now get `RestartLimitExceeded`, like the docs say. They used to get another `Panicked`. Watchers on other nodes still get `Stopped`. ([#102](https://github.com/paxsonsa/murmer-rs/pull/102))
 - If you started an actor with a label that another actor on the same node had, both disappeared from the registry. Now the new one replaces the old one. This also happened if the old one had crashed and was waiting to restart. ([#100](https://github.com/paxsonsa/murmer-rs/pull/100))
 - If you stopped an actor that had crashed and was waiting to restart, it came back anyway. Now it stays stopped, unless its policy is `Permanent`. ([#100](https://github.com/paxsonsa/murmer-rs/pull/100))
 - The delay before a restart never went back down, so an actor that crashes every ten minutes ended up waiting 30 seconds each time. Now the delay starts over once the actor has run for a whole `window` without crashing. ([#100](https://github.com/paxsonsa/murmer-rs/pull/100))
