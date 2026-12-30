@@ -164,6 +164,17 @@ fn who(world: &mut SimWorld) -> Option<String> {
     Some(world.send(&job, Name).unwrap())
 }
 
+/// Crash the actor and return how long it was gone.
+fn time_to_restart(world: &mut SimWorld, job: &Endpoint<Job>) -> Duration {
+    let _ = world.send(job, Crash);
+    let crashed = world.now();
+    while !world.system().receptionist().has_entry(LABEL) {
+        world.advance(Duration::from_millis(10));
+        assert!(world.now() - crashed < LONG_ENOUGH, "it never came back");
+    }
+    world.now() - crashed
+}
+
 // ---------------------------------------------------------------------------
 // Stopping an actor that is between two lives
 // ---------------------------------------------------------------------------
@@ -289,5 +300,37 @@ fn starting_an_actor_with_a_label_in_use_replaces_the_old_one() {
             ["job: Stopped"],
             "{policy:?}"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The delay
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_delay_grows_until_the_actor_has_run_for_a_whole_window() {
+    let mut world = SimWorld::new(1);
+    let (job, _) = start(&world, "a", RestartPolicy::Transient);
+    let ms = Duration::from_millis;
+
+    assert_eq!(time_to_restart(&mut world, &job), ms(100));
+    assert_eq!(time_to_restart(&mut world, &job), ms(200));
+
+    world.advance(Duration::from_secs(59));
+    assert_eq!(time_to_restart(&mut world, &job), ms(400));
+
+    world.advance(Duration::from_secs(61));
+    assert_eq!(time_to_restart(&mut world, &job), ms(100));
+    assert_eq!(time_to_restart(&mut world, &job), ms(200));
+}
+
+#[test]
+fn an_actor_that_crashes_now_and_then_always_waits_the_first_delay() {
+    let mut world = SimWorld::new(1);
+    let (job, _) = start(&world, "a", RestartPolicy::Transient);
+
+    for _ in 0..8 {
+        world.advance(Duration::from_secs(600));
+        assert_eq!(time_to_restart(&mut world, &job), FIRST_DELAY);
     }
 }

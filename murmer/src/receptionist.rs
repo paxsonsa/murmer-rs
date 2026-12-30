@@ -814,6 +814,7 @@ impl Receptionist {
             let mut backoff_duration = config.backoff.initial;
 
             loop {
+                let started = runtime.now();
                 let groups = life.guard.groups.clone();
                 let reason;
                 (mailbox_rx, dispatch_rx, reason) =
@@ -822,8 +823,13 @@ impl Receptionist {
                     break;
                 }
 
-                // Prune timestamps outside the rolling window
                 let now = runtime.now();
+                // It ran for a whole window, so this is a new problem.
+                if now.saturating_sub(started) > config.window {
+                    backoff_duration = config.backoff.initial;
+                }
+
+                // Prune timestamps outside the rolling window
                 while restart_times
                     .front()
                     .is_some_and(|t| now.saturating_sub(*t) > config.window)
