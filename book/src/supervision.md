@@ -37,6 +37,8 @@ Actors can be started with restart policies that control behavior on failure:
 - **Transient** — the actor restarts if it panics, but a clean shutdown is respected. Use this for actors that should survive crashes but can be intentionally stopped.
 - **Permanent** — the actor always restarts, whether it panicked or stopped cleanly. Use this for critical services that must always be running.
 
+A panic in a handler or in `on_actor_terminated` is a crash. If your `ActorFactory` panics while it makes the replacement, murmer treats that as another crash and tries again after the next delay. The first actor is different. murmer makes it when you call `start_with_policy`, so a panic there goes to your code.
+
 ## Configuration
 
 To use restart policies, you provide an `ActorFactory` (which knows how to create fresh instances) and a `RestartConfig`:

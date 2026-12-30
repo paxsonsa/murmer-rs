@@ -76,11 +76,11 @@ fn a_restarted_actor_is_active_again() {
 }
 
 #[test]
-fn a_remote_actor_that_is_registered_twice_counts_once() {
+fn an_actor_that_replaces_another_does_not_add_to_the_count() {
     with_metrics(|read| {
         let world = SimWorld::new(1);
         let receptionist = world.system().receptionist();
-        for _ in 0..2 {
+        let on_another_node = || {
             let (wire_tx, _) = tokio::sync::mpsc::unbounded_channel();
             receptionist.register_remote_from_node::<Job>(
                 "job",
@@ -89,8 +89,16 @@ fn a_remote_actor_that_is_registered_twice_counts_once() {
                 "other",
                 Visibility::Internal,
             );
-        }
+        };
+        on_another_node();
+        on_another_node();
         assert_eq!(read("murmer_actors_active"), 1);
+
+        for _ in 0..2 {
+            receptionist.start("job", Job, ());
+            assert_eq!(read("murmer_actors_active"), 1);
+        }
+        receptionist.stop("job");
         receptionist.deregister("job");
         assert_eq!(read("murmer_actors_active"), 0);
     });

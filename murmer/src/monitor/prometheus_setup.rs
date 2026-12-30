@@ -66,7 +66,10 @@ fn describe_metrics() {
         "murmer_actors_started_total",
         "Total number of actors started"
     );
-    metrics::describe_gauge!("murmer_actors_active", "Number of currently active actors");
+    metrics::describe_gauge!(
+        "murmer_actors_active",
+        "Number of actors this node knows about, on any node"
+    );
     metrics::describe_counter!(
         "murmer_actors_stopped_total",
         "Total number of actors stopped"

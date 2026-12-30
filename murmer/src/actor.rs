@@ -132,6 +132,8 @@ pub trait Actor: Send + 'static {
     type State: Send + 'static;
 
     /// Called when a watched actor terminates. Override to react to failures.
+    ///
+    /// A panic in here is a crash, the same as in a handler.
     fn on_actor_terminated(&mut self, _state: &mut Self::State, _terminated: &ActorTerminated) {
         // default: no-op — actors opt in by overriding
     }
