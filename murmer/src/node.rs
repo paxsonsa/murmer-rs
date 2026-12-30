@@ -32,15 +32,15 @@ pub async fn run_node_receiver(
         match dispatch_tx {
             Some(tx) => {
                 let (resp_tx, resp_rx) = oneshot::channel();
+                let call_id = invocation.call_id;
                 let request = DispatchRequest {
                     invocation,
                     respond_to: resp_tx,
                 };
-                if tx.send(request).is_ok()
-                    && let Ok(response) = resp_rx.await
-                {
-                    let _ = response_tx.send(response);
-                }
+                // If this fails, so does `resp_rx`.
+                let _ = tx.send(request);
+                let response = resp_rx.await;
+                let _ = response_tx.send(response.unwrap_or(RemoteResponse::dropped(call_id)));
             }
             None => {
                 let response = RemoteResponse {

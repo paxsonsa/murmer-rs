@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::instrument;
 use crate::runtime::Runtime;
@@ -25,12 +25,12 @@ use super::net::{Net, RecvHalf};
 ///
 /// 1. Opens a bidirectional QUIC stream to the remote node
 /// 2. Sends `StreamInit { actor_label }` as the first frame
-/// 3. Reads RemoteInvocations from `wire_rx`, serializes, writes to stream
+/// 3. Reads RemoteInvocations from `invocation_rx`, serializes, writes to stream
 /// 4. Reads RemoteResponses from the stream, routes to ResponseRegistry
 ///
-/// **Fail-fast:** If any I/O operation fails the task exits immediately,
-/// failing all pending responses so callers see the error right away
-/// instead of hanging.  The dropped `invocation_rx` causes future
+/// **Fail-fast:** If any I/O operation fails, or the remote node closes the
+/// stream, the task exits, failing all pending responses so callers see the
+/// error right away instead of hanging. Closing `invocation_rx` causes future
 /// `wire_tx.send()` calls to return an error, which propagates back to
 /// the `Endpoint` as a `SendError`.
 pub async fn run_actor_stream_writer(
@@ -41,8 +41,35 @@ pub async fn run_actor_stream_writer(
     mut invocation_rx: mpsc::UnboundedReceiver<RemoteInvocation>,
     response_registry: ResponseRegistry,
 ) {
+    let why_closed = write_invocations(
+        net,
+        runtime,
+        &remote_node_id,
+        &actor_label,
+        &mut invocation_rx,
+        &response_registry,
+    )
+    .await;
+
+    // A caller registers its call and then queues it. Once the queue is closed
+    // and empty, the registry has every call that will never get a response.
+    invocation_rx.close();
+    while invocation_rx.recv().await.is_some() {}
+    response_registry.fail_all(&why_closed);
+    tracing::debug!("Actor stream writer for {actor_label} on {remote_node_id} closed");
+}
+
+/// Write to the stream until it can't be used any more, and return why.
+async fn write_invocations(
+    net: Arc<dyn Net>,
+    runtime: Arc<dyn Runtime>,
+    remote_node_id: &str,
+    actor_label: &str,
+    invocation_rx: &mut mpsc::UnboundedReceiver<RemoteInvocation>,
+    response_registry: &ResponseRegistry,
+) -> String {
     // Open a stream to the remote node
-    let (mut send, recv) = match net.open_actor_stream(&remote_node_id).await {
+    let (mut send, recv) = match net.open_actor_stream(remote_node_id).await {
         Ok(streams) => {
             instrument::stream_opened();
             streams
@@ -51,41 +78,48 @@ pub async fn run_actor_stream_writer(
             tracing::error!(
                 "Failed to open actor stream to {remote_node_id} for {actor_label}: {e}"
             );
-            response_registry.fail_all(&format!("connection to {remote_node_id} unavailable: {e}"));
-            return;
+            return format!("connection to {remote_node_id} unavailable: {e}");
         }
     };
 
     // Send StreamInit
     let init = StreamInit {
-        actor_label: actor_label.clone(),
+        actor_label: actor_label.to_string(),
     };
     let frame = match framing::encode_message(&init) {
         Ok(f) => f,
         Err(e) => {
             tracing::error!("Failed to encode StreamInit: {e}");
-            response_registry.fail_all(&format!("StreamInit encode failed: {e}"));
-            return;
+            return format!("StreamInit encode failed: {e}");
         }
     };
     if let Err(e) = send.write_all(&frame).await {
         tracing::error!("Failed to send StreamInit for {actor_label}: {e}");
-        response_registry.fail_all(&format!("StreamInit send failed: {e}"));
-        return;
+        return format!("StreamInit send failed: {e}");
     }
 
     // Spawn the response reader on the runtime seam (TokioRuntime in prod, the
     // deterministic SimRuntime under simulation) so the remote path runs under
     // either — `tokio::spawn` here would panic with no Tokio reactor in sim.
     let registry_clone = response_registry.clone();
-    let label_clone = actor_label.clone();
+    let label_clone = actor_label.to_string();
+    let (reader_running, mut reader_ended) = oneshot::channel::<()>();
     let reader_handle = runtime.spawn(Box::pin(async move {
         read_responses(recv, registry_clone, label_clone).await;
+        drop(reader_running);
     }));
 
     // Write invocations to the stream using the lean wire format.
     // The payload bytes are written directly — no double-serialization.
-    while let Some(invocation) = invocation_rx.recv().await {
+    loop {
+        let invocation = tokio::select! {
+            biased;
+            // The remote node closed the stream. It won't answer anything we
+            // write now, and the write itself may still succeed.
+            _ = &mut reader_ended => break,
+            invocation = invocation_rx.recv() => invocation,
+        };
+        let Some(invocation) = invocation else { break };
         let frame = framing::encode_invocation_frame(
             invocation.call_id,
             &invocation.message_type,
@@ -98,15 +132,11 @@ pub async fn run_actor_stream_writer(
         }
     }
 
-    // Clean up: finish the send side, abort the response reader, and
-    // fail any in-flight responses so callers don't hang.
+    // Clean up: finish the send side and abort the response reader.
     let _ = send.finish();
     reader_handle.abort();
-    response_registry.fail_all(&format!(
-        "actor stream to {remote_node_id} for {actor_label} closed"
-    ));
     instrument::stream_closed();
-    tracing::debug!("Actor stream writer for {actor_label} on {remote_node_id} closed");
+    format!("actor stream to {remote_node_id} for {actor_label} closed")
 }
 
 /// Read RemoteResponses from the QUIC stream and route them via ResponseRegistry.
