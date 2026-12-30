@@ -9,6 +9,9 @@ updates:
     directory: "/" # Location of package manifests
     schedule:
       interval: "weekly"
+    # A bad release is usually found within days. Security fixes don't wait.
+    cooldown:
+      default-days: 7
     ignore:
       # rand 0.10 is a breaking release and we cannot take it yet: foca types
       # our SWIM state as `Foca<_, _, StdRng, _>`, so foca and murmer must agree
@@ -29,3 +32,34 @@ updates:
         versions: [">= 0.10"]
       - dependency-name: "rand_chacha"
         versions: [">= 0.10"]
+
+  # murmer-py isn't in the workspace, so it has lockfiles of its own.
+  - package-ecosystem: "cargo"
+    directory: "/murmer-py"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    groups:
+      murmer-py:
+        patterns: ["*"]
+  - package-ecosystem: "uv"
+    directory: "/murmer-py"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    groups:
+      python-dev:
+        patterns: ["*"]
+
+  # The workflows pin actions to a commit. This moves the pins.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]

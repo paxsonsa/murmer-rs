@@ -69,5 +69,6 @@ The [determinism chapter](book/src/simulation-determinism.md) has the reasons.
 
 - Commit messages and PR titles look like `fix(cluster): only announce local actors`. PRs get squashed.
 - Never commit `*.key` files. They're secret node identities.
+- Workflows pin every action to a commit, with the version in a comment. Dependabot updates them.
 - A release changes the version in `Cargo.toml` (3 places), `murmer-py/Cargo.toml`, both `Cargo.lock` files and `CHANGELOG.md`. When the minor version changes, also update the `murmer = "0.x"` lines in `README.md`, `book/src/` and `murmer/src/lib.rs`.
 - Pushing a `v1.2.3` tag publishes to crates.io and PyPI. Only the maintainer decides when to do that.
