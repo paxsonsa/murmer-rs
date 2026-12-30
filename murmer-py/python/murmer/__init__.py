@@ -505,6 +505,7 @@ class System:
         /,
         *args: Any,
         visibility: str = "internal",
+        restart: bool = False,
         **kwargs: Any,
     ) -> Endpoint:
         """Start an actor in its own process and return its endpoint.
@@ -517,14 +518,22 @@ class System:
         ``if __name__ == "__main__":``, because the new process imports it too.
 
         Raises ``HandlerError`` if creating the actor raises. If the process dies
-        later, calls raise ``ActorUnavailable``, and it isn't restarted.
+        later, the actor is gone and calls raise ``ActorUnavailable``.
+
+        Pass ``restart=True`` to start a new process when that happens. It creates
+        the actor again from the same arguments, so the old state is lost. The label,
+        the groups and every endpoint keep working. The call it was working on raises
+        ``ActorUnavailable``, and the others wait. murmer gives up if the process dies
+        again after 5 restarts in a row.
         """
         from ._process import ProcessHost
 
         if not callable(factory):
             name = type(factory).__name__
             raise TypeError(f"pass the class {name}, not an instance of it")
-        host = ProcessHost(self, label, factory, args, kwargs)
+        if not isinstance(restart, bool):
+            raise TypeError(f"restart has to be True or False, not {restart!r}")
+        host = ProcessHost(self, label, factory, args, kwargs, restart=restart)
         try:
             await asyncio.wrap_future(host.ready)
             raw = self._raw.start(label, host, visibility)

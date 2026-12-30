@@ -19,7 +19,8 @@
 //!
 //! When an actor crashes repeatedly, [`BackoffConfig`] applies exponential
 //! backoff between restarts to avoid tight crash loops. The delay starts at
-//! `initial` and doubles (by `multiplier`) up to `max`.
+//! `initial` and doubles (by `multiplier`) up to `max`. It starts over once the
+//! actor has run for a whole [`window`](RestartConfig::window).
 
 use std::time::Duration;
 
@@ -106,7 +107,7 @@ pub enum RestartPolicy {
     Temporary,
     /// Restart only on crash (panic), not clean stop
     Transient,
-    /// Always restart regardless of reason
+    /// Always restart regardless of reason, even after `stop()`
     Permanent,
 }
 
@@ -136,7 +137,8 @@ pub struct RestartConfig {
     pub policy: RestartPolicy,
     /// Maximum number of restarts allowed within the rolling `window`.
     pub max_restarts: u32,
-    /// Rolling time window for counting restarts.
+    /// Rolling time window for counting restarts. An actor that has run for this
+    /// long without crashing goes back to the `initial` backoff delay.
     pub window: Duration,
     pub backoff: BackoffConfig,
 }

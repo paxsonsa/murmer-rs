@@ -203,6 +203,8 @@ An actor can find out when another one stops. This supervisor starts a new worke
 
 The rest of the program finds the current worker through the group. `examples/watching.py` has all of it.
 
+If you only want the same actor back, use [`restart=True`](#restarting-an-actor-that-crashed). It's less code, and other nodes can call the actor again right away. With a new label they can take 5 seconds to see it.
+
 Call `self.ctx.watch(label)` for an actor on any node. When that actor stops, murmer calls your `on_actor_terminated` method with its label. It waits its turn like any other message, so it never runs in the middle of a handler.
 
 You get one call for each `watch`. If there's no actor with that label, the call comes right away. That way you can't miss an actor that died just before you started to watch it.
@@ -360,9 +362,46 @@ A few things to know before you use it:
 - The class has to be importable from a file. You can't define it inside a function or in the REPL. The arguments have to work with pickle.
 - The constructor and every handler run on the new process's main thread.
 - If the constructor raises, `start_process` raises a `HandlerError`.
-- If the process dies, calls to the actor raise `ActorUnavailable`. murmer doesn't restart it, because its state is gone.
+- If the process dies, the actor is gone and calls to it raise `ActorUnavailable`. You can ask for a [restart](#restarting-an-actor-that-crashed) instead.
 - When you call `shutdown` or your program exits, a process that's still working gets 5 seconds to finish its call. Then murmer kills it.
 - The actor can't start other actors or shut the system down.
+
+### Restarting an actor that crashed
+
+Pass `restart=True`, and murmer starts a new process when the old one dies:
+
+```python
+{{#include ../../murmer-py/examples/restarting.py:restart}}
+```
+
+That prints:
+
+```text
+answer 1 from big-model
+answer 2 from big-model
+lost that one: the process for 'model' exited with code 1
+answer 1 from big-model
+```
+
+The new process creates the actor again from the same arguments. The old state is gone, so the count is back to 1. The label, the groups and every endpoint keep working, and other nodes don't notice the restart.
+
+The call it was working on raises `ActorUnavailable`. The actor may have done half of that work, so murmer doesn't run it again. All the other calls wait for the new process.
+
+The first restart comes after 0.1 seconds, and the delay doubles each time. If the process dies again after 5 restarts in a row, murmer gives up. Then the actor is gone, and the actors that [watch it](#watching-other-actors) find out. A process that stays up for a minute starts over with the count and the delay.
+
+Every restart logs a warning with the reason, through Python's `logging`.
+
+This only helps when the process dies, like in a segfault or when the system runs out of memory. An exception in a handler doesn't stop the actor, so there's nothing to restart. murmer also can't tell when a handler is stuck.
+
+Before you use it:
+
+- Load everything in the constructor. If you call a handler to set the actor up after `start_process`, nobody calls it for the new process.
+- Stopping still works. After `system.stop`, `ctx.stop` or `shutdown` the actor stays stopped. Don't use `sys.exit()` in a handler for that, because it counts as a crash.
+- If the constructor raises the first time, `start_process` raises like it always does. If it raises during a restart, the traceback goes to the log and it counts as another crash.
+- murmer keeps the arguments and sends them again. If you change a list after you passed it, the new process gets the changed one.
+- The new process imports your code again, so it picks up any edits you made since.
+- The new process isn't watching anyone, even if the old one was.
+- If your constructor has a parameter called `restart`, pass it by position.
 
 ### Spreading work across processes
 
@@ -388,7 +427,7 @@ On my Mac, counting the primes below 2,000,000 takes 7.9 seconds with one worker
 |---|---|
 | `murmer.HandlerError` | The handler raised, or the constructor did in `start_process`. `type_name`, `message` and `traceback` describe the original exception as text. For a Rust actor, it [returned an `Err`](#when-a-rust-handler-fails). |
 | `murmer.UnknownHandler` | The actor has no handler with that name. |
-| `murmer.ActorUnavailable` | The actor has stopped, its own process died, or its node is gone. You also get it from `pick` if the group is empty. |
+| `murmer.ActorUnavailable` | The actor has stopped, its own process died, or its node is gone. You also get it from `pick` if the group is empty. If you started the actor with [`restart=True`](#restarting-an-actor-that-crashed), the next call can work again. |
 | `murmer.MurmerError` | The base class for the others. You get it directly if the connection breaks or a remote actor stops while you're calling it. |
 
 To catch every way of losing an actor, catch `HandlerError` first and then `MurmerError`:
@@ -449,5 +488,5 @@ It takes the same filters as `tracing`, so `"warn,murmer::cluster=debug"` works 
 ## What doesn't work yet
 
 - There's no edge client. A Python program has to join the cluster as a full node.
-- There are no restart policies. If a Python actor stops, it stays stopped, unless [another actor starts a new one](#watching-other-actors).
+- murmer can only [restart](#restarting-an-actor-that-crashed) an actor that has its own process, and only when that process dies. You can't ask for a restart when a handler raises.
 - `lookup` doesn't check types. It returns whatever actor has that label.

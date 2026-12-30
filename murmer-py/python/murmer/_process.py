@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import contextlib
+import functools
 import itertools
 import multiprocessing
 import os
@@ -41,6 +42,7 @@ from . import (
     _encode_error,
     _encode_exception,
     _Host,
+    _log,
     _native,
 )
 
@@ -50,6 +52,13 @@ _SPAWN = multiprocessing.get_context("spawn")
 # How long a process gets to finish its current call when the system shuts down
 # or the program exits.
 GRACE = 5.0
+
+# How long to wait before each restart. If the process dies once more after the
+# last one, the actor is gone.
+RESTART_DELAYS = (0.1, 0.2, 0.4, 0.8, 1.6)
+
+# A process that was up for this many seconds starts over with the first delay.
+STEADY = 60.0
 
 # What a child knows about the system without asking.
 _FACTS = ("is_clustered", "node_id", "local_addr", "endpoint_id", "seed_addr")
@@ -83,21 +92,24 @@ def _settle(future: Future, result: Any) -> None:
 # =============================================================================
 
 
-class ProcessHost:
-    """Stands in for ``_Host`` when the actor is in another process."""
+class _Child:
+    """One process that runs the actor, and this side of the pipe to it."""
 
     def __init__(
-        self, system: System, label: str, factory: Callable, args: tuple, kwargs: dict
+        self,
+        system: System,
+        label: str,
+        loop: asyncio.AbstractEventLoop,
+        factory: Callable,
+        args: tuple,
+        kwargs: dict,
     ) -> None:
         self._system = system
         self._label = label
-        self._loop = asyncio.get_running_loop()
-        self._replies: queue.SimpleQueue[bytes | None] = queue.SimpleQueue()
+        self._loop = loop
         self._groups: dict[str, _native.Group] = {}
-        self._registered = False
-        self._closing = False
-        self._gone = False
-        self.ready: Future[None] = Future()
+        self._watching: list[str] = []
+        self.replies: queue.SimpleQueue[bytes | None] = queue.SimpleQueue()
 
         ours, theirs = _SPAWN.Pipe()
         self._pipe = _Pipe(ours)
@@ -113,74 +125,43 @@ class ProcessHost:
         finally:
             theirs.close()
 
-        self.reader = threading.Thread(target=self._read, name=f"murmer {label}", daemon=True)
-        system._processes.add(self)
-        _running.add(self)
-        self.reader.start()
-
-    def _murmer_dispatch(self, method: str, payload: bytes) -> bytes:
-        return self._request("call", method, payload)
-
-    def _murmer_terminated(self, label: str) -> bytes:
-        return self._request("terminated", label)
-
-    def _request(self, *message: Any) -> bytes:
-        # If the process is gone, the reader has left a None in the queue.
-        with contextlib.suppress(OSError):
+    def send(self, *message: Any) -> bool:
+        """``False`` if the process is gone and can't have seen all of it."""
+        try:
             self._pipe.send(*message)
-        reply = self._replies.get()
-        if reply is None:
-            self._replies.put(None)
-            return _encode_error(_UNAVAILABLE, self._exited())
-        return reply
+        except OSError:
+            return False
+        return True
 
-    def _murmer_stopped(self) -> None:
-        self.close()
-
-    def registered(self) -> None:
-        """The actor is in the registry now, so take it out if the process dies."""
-        self._registered = True
-        if self._gone:
-            self._system.stop(self._label)
-
-    def close(self) -> None:
-        """Ask the process to exit once it finishes its current call."""
-        self._closing = True
-        with contextlib.suppress(OSError):
-            self._pipe.send("exit")
-
-    def kill(self) -> None:
-        self._closing = True
-        self.process.kill()
-
-    def _exited(self) -> str:
+    def exited(self) -> str:
         return f"the process for {self._label!r} exited with code {self.process.exitcode}"
 
-    def _read(self) -> None:
+    def wait_until_ready(self) -> MurmerError | None:
+        """``None`` once the actor exists. If that fails, the process is dead."""
+        error = None
         pipe = self._pipe.connection
         with contextlib.suppress(EOFError, OSError):
             # On Windows the pipe stays open if the process dies before it picks up
             # its end, so watch the process too until the first message.
             if pipe in wait([pipe, self.process.sentinel]):
-                while True:
-                    kind, *rest = pipe.recv()
-                    getattr(self, f"_on_{kind}")(*rest)
-
+                _, *raised = pipe.recv()
+                if not raised:
+                    return None
+                error = HandlerError(*raised)
+                self.process.kill()  # It has nothing left to do.
         self.process.join()
-        self._gone = True
-        self._system._processes.discard(self)
-        _running.discard(self)
-        self._replies.put(None)
-        if not self.ready.done():
-            _settle(self.ready, MurmerError(f"{self._exited()} before the actor started"))
-        if self._registered and not self._closing:
-            self._system.stop(self._label)
+        return error or MurmerError(f"{self.exited()} before the actor started")
 
-    def _on_ready(self, *error: str) -> None:
-        _settle(self.ready, HandlerError(*error) if error else None)
+    def read(self) -> None:
+        """Do what the process asks, until it's dead."""
+        with contextlib.suppress(EOFError, OSError):
+            while True:
+                kind, *rest = self._pipe.connection.recv()
+                getattr(self, f"_on_{kind}")(*rest)
+        self.process.join()
 
     def _on_reply(self, reply: bytes) -> None:
-        self._replies.put(reply)
+        self.replies.put(reply)
 
     def _on_stop(self, label: str) -> None:
         self._system.stop(label)
@@ -210,7 +191,16 @@ class ProcessHost:
         return self._groups[name]
 
     def _on_watch(self, watcher: str, label: str) -> None:
+        self._watching.append(label)
         self._system._raw.watch(watcher, label)
+
+    def unwatch(self, label: str) -> bool:
+        """End one watch. ``False`` if an earlier process asked for it, not this one."""
+        try:
+            self._watching.remove(label)
+        except ValueError:
+            return False
+        return True
 
     def _on_ask(self, request: int, label: str, method: str, payload: bytes) -> None:
         ask = self._ask(request, label, method, payload)
@@ -233,8 +223,163 @@ class ProcessHost:
         await asyncio.to_thread(self._answer, request, answer)
 
     def _answer(self, request: int, answer: Any) -> None:
-        with contextlib.suppress(OSError):
-            self._pipe.send("answer", request, answer)
+        self.send("answer", request, answer)
+
+
+class ProcessHost:
+    """Stands in for ``_Host`` when the actor is in another process.
+
+    With ``restart``, this outlives the process. The actor stays registered and only
+    ``child`` changes, so nobody else has to know.
+    """
+
+    def __init__(
+        self,
+        system: System,
+        label: str,
+        factory: Callable,
+        args: tuple,
+        kwargs: dict,
+        *,
+        restart: bool,
+    ) -> None:
+        self._system = system
+        self._label = label
+        self._loop = asyncio.get_running_loop()
+        new_child = functools.partial(_Child, system, label, self._loop, factory, args, kwargs)
+        # Don't hold on to the arguments if nobody needs them again.
+        self._new_child = new_child if restart else None
+
+        # Guards the rest, and wakes the threads that wait for a change.
+        self._changed = threading.Condition()
+        self._up = False  # The child takes calls.
+        self._closing = False
+        self._gone = False
+        self._registered = False
+        self._why = ""
+        self.child = new_child()
+
+        self.ready: Future[None] = Future()
+        self.reader = threading.Thread(target=self._read, name=f"murmer {label}", daemon=True)
+        system._processes.add(self)
+        _running.add(self)
+        self.reader.start()
+
+    def _murmer_dispatch(self, method: str, payload: bytes) -> bytes:
+        return self._request("call", method, payload)
+
+    def _murmer_terminated(self, label: str) -> bytes:
+        return self._request("terminated", label)
+
+    def _request(self, kind: str, *rest: Any) -> bytes:
+        while (child := self._wait_for_child()) is not None:
+            if kind == "terminated" and not child.unwatch(*rest):
+                return b""
+            sent = child.send(kind, *rest)
+            reply = child.replies.get()  # None if the process died.
+            if reply is not None:
+                return reply
+            if sent:
+                # It may have done some of the work, so don't try again.
+                return _encode_error(_UNAVAILABLE, child.exited())
+        return _encode_error(_UNAVAILABLE, self._why)
+
+    def _wait_for_child(self) -> _Child | None:
+        """The process to send a call to. ``None`` if there won't be another one."""
+        with self._changed:
+            self._changed.wait_for(lambda: self._up or self._gone)
+            return self.child if self._up else None
+
+    def _murmer_stopped(self) -> None:
+        self.close()
+
+    def registered(self) -> None:
+        """The actor is in the registry now, so take it out if the process dies."""
+        self._registered = True
+        if self._gone:
+            self._system.stop(self._label)
+
+    def close(self) -> None:
+        """Ask the process to exit once it finishes its current call."""
+        self._close()
+        self.child.send("exit")
+
+    def kill(self) -> None:
+        self._close()
+        self.child.process.kill()
+
+    def _close(self) -> None:
+        with self._changed:
+            self._closing = True
+            self._changed.notify_all()
+
+    def _read(self) -> None:
+        """Runs in a thread of its own for as long as the actor lives."""
+        error = self.child.wait_until_ready()
+        _settle(self.ready, error)
+        if error is None:
+            self._run()
+        with self._changed:
+            self._gone = True
+            self._changed.notify_all()
+        self._system._processes.discard(self)
+        _running.discard(self)
+        if self._registered and not self._closing:
+            self._system.stop(self._label)
+
+    def _run(self) -> None:
+        """Take calls until the process dies, then start over if we can."""
+        restarts = 0
+        error: Exception | None = None
+        while True:
+            if error is None:
+                started = time.monotonic()
+                self._take_calls()
+                if time.monotonic() - started >= STEADY:
+                    restarts = 0
+                self._why = self.child.exited()
+            else:
+                self._why = f"couldn't start {self._label!r} again: {error}"
+
+            # `close` has to come before the new process exists, or find it here.
+            with self._changed:
+                if self._new_child is None or not self._wait_to_restart(restarts, error):
+                    return
+                restarts += 1
+                try:
+                    self.child = self._new_child()
+                except Exception as exc:
+                    error = exc
+                    continue
+            error = self.child.wait_until_ready()
+
+    def _take_calls(self) -> None:
+        with self._changed:
+            self._up = True
+            self._changed.notify_all()
+        self.child.read()
+        with self._changed:
+            self._up = False
+        self.child.replies.put(None)
+
+    def _wait_to_restart(self, restarts: int, error: Exception | None) -> bool:
+        """``False`` if the actor was stopped or has run out of restarts."""
+        if self._stopping():
+            return False
+        # What the constructor raised, if that's the problem.
+        details = "\n" + error.traceback if isinstance(error, HandlerError) else ""
+        if restarts == len(RESTART_DELAYS):
+            _log.error("%s, after %d restarts in a row. Giving up.%s", self._why, restarts, details)
+            return False
+        delay = RESTART_DELAYS[restarts]
+        _log.warning("%s. Starting it again in %s seconds.%s", self._why, delay, details)
+        self._changed.wait_for(lambda: self._closing, delay)
+        return not self._stopping()
+
+    def _stopping(self) -> bool:
+        # Without its event loop the program is about to exit, and then a new process
+        # can't import the script anymore.
+        return self._closing or self._loop.is_closed()
 
 
 def close_all(hosts: Iterable[ProcessHost]) -> None:
