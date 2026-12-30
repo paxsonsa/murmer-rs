@@ -21,6 +21,7 @@
 
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -222,8 +223,10 @@ pub(crate) enum EntryLocation {
         endpoint_factory: Box<dyn ErasedEndpointFactory>,
         /// Non-generic channel for routing incoming remote messages
         dispatch_tx: mpsc::UnboundedSender<DispatchRequest>,
-        /// Shutdown signal for the supervisor
+        /// Shutdown signal for the supervisor. Dropping it stops the actor too.
         shutdown_tx: Option<oneshot::Sender<()>>,
+        /// Which life of which actor this is. A label can be used again.
+        life_id: u64,
     },
     Remote {
         wire_tx: mpsc::UnboundedSender<RemoteInvocation>,
@@ -281,9 +284,13 @@ impl Default for ReceptionistConfig {
 
 /// Deregister guard — dropped when the supervisor exits, triggering auto-deregister.
 /// Carries the termination reason so watches receive accurate information.
+///
+/// It only removes its own entry. If another actor has taken the label since,
+/// that one stays.
 pub(crate) struct DeregisterGuard {
     pub(crate) receptionist: Receptionist,
     pub(crate) label: String,
+    pub(crate) life_id: u64,
     pub(crate) reason: Arc<Mutex<TerminationReason>>,
     /// Filled in on drop with the groups the actor was in, so that a restart can
     /// put it back.
@@ -293,7 +300,9 @@ pub(crate) struct DeregisterGuard {
 impl Drop for DeregisterGuard {
     fn drop(&mut self) {
         let reason = self.reason.lock().unwrap().clone();
-        let groups = self.receptionist.remove_actor(&self.label, reason);
+        let groups = self.receptionist.remove_entry(&self.label, reason, |entry| {
+            matches!(entry.location, EntryLocation::Local { life_id, .. } if life_id == self.life_id)
+        });
         *self.groups.lock().unwrap() = groups;
     }
 }
@@ -338,6 +347,29 @@ impl<A: Actor + RemoteDispatch + 'static> Life<A> {
     }
 }
 
+/// Kept in the registry for each actor that may restart. Dropping it tells the
+/// actor's restart loop to give up, whether the actor is running, crashing or
+/// waiting for the delay.
+struct RestartTicket {
+    /// `false` if the actor's policy brings it back from a stop as well.
+    ends_on_stop: bool,
+    _valid: oneshot::Sender<()>,
+}
+
+/// The restart loop's side of a [`RestartTicket`].
+struct TicketHolder(oneshot::Receiver<()>);
+
+impl TicketHolder {
+    fn is_valid(&mut self) -> bool {
+        matches!(self.0.try_recv(), Err(oneshot::error::TryRecvError::Empty))
+    }
+
+    /// Returns once the ticket is no longer valid.
+    async fn revoked(&mut self) {
+        let _ = (&mut self.0).await;
+    }
+}
+
 /// Pending listing notification for delayed flush.
 struct PendingListingNotification {
     label: String,
@@ -360,6 +392,9 @@ struct ReceptionistInner {
     watches: Mutex<HashMap<String, Vec<WatchEntry>>>,
     pending_notifications: Mutex<Vec<PendingListingNotification>>,
     blip_pending: Mutex<HashMap<String, SpawnHandle>>,
+    last_life_id: AtomicU64,
+    /// By label. Only change it while holding the `entries` lock.
+    restart_tickets: Mutex<HashMap<String, RestartTicket>>,
     /// The runtime seam: all supervisor/background spawns and timers go through
     /// this, so a deterministic `SimRuntime` can drive the whole node.
     runtime: Arc<dyn Runtime>,
@@ -439,6 +474,8 @@ impl Receptionist {
                 watches: Mutex::new(HashMap::new()),
                 pending_notifications: Mutex::new(Vec::new()),
                 blip_pending: Mutex::new(HashMap::new()),
+                last_life_id: AtomicU64::new(0),
+                restart_tickets: Mutex::new(HashMap::new()),
                 runtime,
                 terminate_hook: Mutex::new(None),
             }),
@@ -557,7 +594,7 @@ impl Receptionist {
         let (mailbox_tx, mailbox_rx) = mpsc::unbounded_channel();
         let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
         let (entry, life) = self.new_life::<A>(label, visibility, &mailbox_tx, &dispatch_tx);
-        self.register_local(entry);
+        self.register_local(entry, None);
 
         self.inner.runtime.spawn(Box::pin(async move {
             life.run(actor, state, mailbox_rx, dispatch_rx).await;
@@ -582,6 +619,7 @@ impl Receptionist {
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let (system_tx, system_rx) = mpsc::unbounded_channel();
         let exit_reason = Arc::new(Mutex::new(TerminationReason::Stopped));
+        let life_id = self.inner.last_life_id.fetch_add(1, Ordering::Relaxed) + 1;
 
         let entry = ActorEntry {
             label: label.to_string(),
@@ -593,6 +631,7 @@ impl Receptionist {
                 }),
                 dispatch_tx: dispatch_tx.clone(),
                 shutdown_tx: Some(shutdown_tx),
+                life_id,
             },
             keys: Vec::new(),
             node_id: self.inner.config.node_id.clone(),
@@ -613,6 +652,7 @@ impl Receptionist {
             guard: DeregisterGuard {
                 receptionist: self.clone(),
                 label: label.to_string(),
+                life_id,
                 reason: exit_reason,
                 groups: Arc::default(),
             },
@@ -620,30 +660,40 @@ impl Receptionist {
         (entry, life)
     }
 
-    /// Put a local actor in the registry and announce it.
-    fn register_local(&self, entry: ActorEntry) {
+    /// Put a new actor in the registry. If another local actor has the label,
+    /// that one is removed first, which also stops it. If one is waiting to
+    /// restart under the label, it no longer will.
+    fn register_local(&self, entry: ActorEntry, ticket: Option<RestartTicket>) {
         instrument::actor_started(&entry.actor_type_name);
-        self.insert_local_entry(entry);
+        let mut entries = self.inner.entries.lock().unwrap();
+        let mut tickets = self.inner.restart_tickets.lock().unwrap();
+        match ticket {
+            Some(ticket) => tickets.insert(entry.label.clone(), ticket),
+            None => tickets.remove(&entry.label),
+        };
+        drop(tickets);
+        self.remove_locked(
+            &mut entries,
+            &entry.label,
+            TerminationReason::Stopped,
+            |old| matches!(old.location, EntryLocation::Local { .. }),
+        );
+        self.insert_local(&mut entries, entry);
     }
 
-    fn insert_local_entry(&self, entry: ActorEntry) {
-        let label = entry.label.clone();
-        let registered = ActorEvent::Registered {
-            label: label.clone(),
-            actor_type: entry.actor_type_name.clone(),
-            visibility: entry.visibility,
-        };
-        self.inner
-            .entries
-            .lock()
-            .unwrap()
-            .insert(label.clone(), entry);
-
+    /// Add a local actor's entry and announce it. The caller keeps the entries
+    /// locked, so the label can't change hands halfway.
+    fn insert_local(&self, entries: &mut BTreeMap<String, ActorEntry>, entry: ActorEntry) {
         // Record in oplog (respects blip window if configured)
-        self.record_register_op(&label);
+        self.record_register_op(&entry);
 
         instrument::receptionist_registration();
-        self.emit(registered);
+        self.emit(ActorEvent::Registered {
+            label: entry.label.clone(),
+            actor_type: entry.actor_type_name.clone(),
+            visibility: entry.visibility,
+        });
+        entries.insert(entry.label.clone(), entry);
     }
 
     /// Prepare a local actor for deferred start.
@@ -677,7 +727,7 @@ impl Receptionist {
         let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
         let (entry, life) =
             self.new_life::<A>(label, Visibility::Internal, &mailbox_tx, &dispatch_tx);
-        self.register_local(entry);
+        self.register_local(entry, None);
 
         // The ReadyHandle owns the deregister guard until start() hands it to
         // the supervisor task, so dropping the handle deregisters the actor.
@@ -742,7 +792,15 @@ impl Receptionist {
         let (mut actor, mut state) = factory.create();
         let (entry, mut life) =
             self.new_life::<F::Actor>(label, Visibility::Internal, &mailbox_tx, &dispatch_tx);
-        self.register_local(entry);
+        let (valid, ticket) = oneshot::channel();
+        let mut ticket = TicketHolder(ticket);
+        self.register_local(
+            entry,
+            Some(RestartTicket {
+                ends_on_stop: !should_restart(&config.policy, &TerminationReason::Stopped),
+                _valid: valid,
+            }),
+        );
 
         let receptionist = self.clone();
         let label = label.to_string();
@@ -760,7 +818,7 @@ impl Receptionist {
                 let reason;
                 (mailbox_rx, dispatch_rx, reason) =
                     life.run(actor, state, mailbox_rx, dispatch_rx).await;
-                if !should_restart(&config.policy, &reason) {
+                if !should_restart(&config.policy, &reason) || !ticket.is_valid() {
                     break;
                 }
 
@@ -777,28 +835,34 @@ impl Receptionist {
                 if restart_times.len() >= config.max_restarts as usize {
                     instrument::actor_restart_limit_exceeded(std::any::type_name::<F::Actor>());
                     // The previous life's guard already removed the entry.
-                    // Re-register briefly so deregister_with_reason can fire watches.
+                    // Re-register briefly so that removing it can fire watches.
                     let (entry, _) = receptionist.new_life::<F::Actor>(
                         &label,
                         Visibility::Internal,
                         &mailbox_tx,
                         &dispatch_tx,
                     );
-                    receptionist
-                        .inner
-                        .entries
-                        .lock()
-                        .unwrap()
-                        .insert(label.clone(), entry);
-                    receptionist
-                        .deregister_with_reason(&label, TerminationReason::RestartLimitExceeded);
+                    let mut entries = receptionist.inner.entries.lock().unwrap();
+                    if ticket.is_valid() {
+                        entries.insert(label.clone(), entry);
+                        receptionist.remove_locked(
+                            &mut entries,
+                            &label,
+                            TerminationReason::RestartLimitExceeded,
+                            |_| true,
+                        );
+                    }
                     break;
                 }
 
                 restart_times.push_back(now);
 
                 // Apply backoff delay
-                runtime.sleep(backoff_duration).await;
+                tokio::select! {
+                    biased;
+                    _ = ticket.revoked() => break,
+                    _ = runtime.sleep(backoff_duration) => {}
+                }
                 backoff_duration = Duration::from_secs_f64(
                     (backoff_duration.as_secs_f64() * config.backoff.multiplier)
                         .min(config.backoff.max.as_secs_f64()),
@@ -812,25 +876,26 @@ impl Receptionist {
                     &mailbox_tx,
                     &dispatch_tx,
                 );
-                {
-                    let mut entries = receptionist.inner.entries.lock().unwrap();
-                    for key in groups.lock().unwrap().drain(..) {
-                        receptionist.add_to_group(&mut entry, &key.id);
-                    }
-                    entries.insert(label.clone(), entry);
+
+                let mut entries = receptionist.inner.entries.lock().unwrap();
+                if !ticket.is_valid() {
+                    break;
                 }
-
+                for key in groups.lock().unwrap().drain(..) {
+                    receptionist.add_to_group(&mut entry, &key.id);
+                }
                 // The previous life's guard announced a Remove, so peers have
-                // dropped this actor. Announce it again.
-                receptionist.record_register_op(&label);
-
+                // dropped this actor. This announces it again.
+                receptionist.insert_local(&mut entries, entry);
                 instrument::actor_restarted(std::any::type_name::<F::Actor>());
-                instrument::receptionist_registration();
-                receptionist.emit(ActorEvent::Registered {
-                    label: label.clone(),
-                    actor_type: std::any::type_name::<F::Actor>().to_string(),
-                    visibility: Visibility::Internal,
-                });
+            }
+
+            // The actor is gone for good. If the ticket isn't valid, the one in
+            // the registry belongs to another actor.
+            let _entries = receptionist.inner.entries.lock().unwrap();
+            if ticket.is_valid() {
+                let mut tickets = receptionist.inner.restart_tickets.lock().unwrap();
+                tickets.remove(&label);
             }
         }));
 
@@ -930,23 +995,23 @@ impl Receptionist {
     /// Deregister an actor with a specific termination reason.
     /// Fires any watches registered for this actor.
     pub fn deregister_with_reason(&self, label: &str, reason: TerminationReason) {
-        self.remove_actor(label, reason);
+        let mut entries = self.inner.entries.lock().unwrap();
+        self.stop_restarting(label);
+        self.remove_locked(&mut entries, label, reason, |_| true);
     }
 
-    /// Deregister an actor and return the groups it was in.
-    fn remove_actor(&self, label: &str, reason: TerminationReason) -> Vec<ErasedReceptionKey> {
-        // Cancel any pending blip timer
-        if let Some(handle) = self.inner.blip_pending.lock().unwrap().remove(label) {
-            handle.abort();
+    /// Keep an actor from restarting, now that somebody has stopped it. The
+    /// caller holds the entries lock. Does nothing if the actor's policy is to
+    /// restart after a stop.
+    fn stop_restarting(&self, label: &str) {
+        let mut tickets = self.inner.restart_tickets.lock().unwrap();
+        if tickets.get(label).is_some_and(|ticket| ticket.ends_on_stop) {
+            tickets.remove(label);
         }
-
-        self.remove_entry(label, reason, |_| true)
     }
 
     /// Remove `label` if its entry satisfies `matches`, and tell everyone who
-    /// was following it. Returns the groups it was in. The entries lock is held
-    /// throughout, so a concurrent `start` of the same label can't log its
-    /// Register before our Remove.
+    /// was following it. Returns the groups it was in.
     fn remove_entry(
         &self,
         label: &str,
@@ -954,8 +1019,25 @@ impl Receptionist {
         matches: impl FnOnce(&ActorEntry) -> bool,
     ) -> Vec<ErasedReceptionKey> {
         let mut entries = self.inner.entries.lock().unwrap();
+        self.remove_locked(&mut entries, label, reason, matches)
+    }
+
+    /// The caller keeps the entries locked, so a concurrent `start` of the same
+    /// label can't log its Register before our Remove.
+    fn remove_locked(
+        &self,
+        entries: &mut BTreeMap<String, ActorEntry>,
+        label: &str,
+        reason: TerminationReason,
+        matches: impl FnOnce(&ActorEntry) -> bool,
+    ) -> Vec<ErasedReceptionKey> {
         if !entries.get(label).is_some_and(matches) {
             return Vec::new();
+        }
+
+        // Cancel any pending blip timer
+        if let Some(handle) = self.inner.blip_pending.lock().unwrap().remove(label) {
+            handle.abort();
         }
 
         if let Some(entry) = entries.remove(label) {
@@ -1078,6 +1160,9 @@ impl Receptionist {
     /// Stop a local actor gracefully. Sends shutdown signal to supervisor.
     /// The supervisor will exit, and the DeregisterGuard will auto-deregister.
     ///
+    /// Also works on an actor that has crashed and is waiting to restart. Either
+    /// way, a [`Permanent`](RestartPolicy::Permanent) actor comes back.
+    ///
     /// # Examples
     ///
     /// ```rust,ignore
@@ -1085,6 +1170,7 @@ impl Receptionist {
     /// ```
     pub fn stop(&self, label: &str) {
         let mut entries = self.inner.entries.lock().unwrap();
+        self.stop_restarting(label);
         if let Some(entry) = entries.get_mut(label)
             && let EntryLocation::Local { shutdown_tx, .. } = &mut entry.location
             && let Some(tx) = shutdown_tx.take()
@@ -1614,8 +1700,8 @@ impl Receptionist {
         };
 
         for label in &labels_to_remove {
-            // deregister handles watches + event emission
-            self.deregister(label);
+            // This handles watches + event emission
+            self.remove_entry(label, TerminationReason::Stopped, |e| e.node_id == node_id);
         }
 
         labels_to_remove
@@ -1630,20 +1716,18 @@ impl Receptionist {
     // DELAYED FLUSH & BLIP AVOIDANCE
     // =========================================================================
 
-    /// Announce the actor that was just registered under `label`, once it has
-    /// lived through the blip window if one is configured.
-    fn record_register_op(&self, label: &str) {
+    /// Announce an actor that is being registered, once it has lived through the
+    /// blip window if one is configured.
+    fn record_register_op(&self, entry: &ActorEntry) {
         let Some(window) = self.inner.config.blip_window else {
             // No blip window: commit immediately
-            if let Some(entry) = self.inner.entries.lock().unwrap().get(label) {
-                self.announce(entry);
-            }
+            self.announce(entry);
             return;
         };
 
         // Blip avoidance: delay the oplog entry
         let receptionist = self.clone();
-        let label_owned = label.to_string();
+        let label = entry.label.clone();
         // Routed through the Runtime seam so the blip debounce is sim-runnable:
         // a raw tokio::spawn + tokio::time::sleep would panic under SimWorld
         // (no reactor / no timer driver), and `runtime.sleep` runs on virtual
@@ -1662,7 +1746,7 @@ impl Receptionist {
             // Both happen under the entries lock, so a `check_in` at the same
             // moment either gets its group into this op or logs its own.
             let entries = receptionist.inner.entries.lock().unwrap();
-            if let Some(entry) = entries.get(&label_owned) {
+            if let Some(entry) = entries.get(&label) {
                 receptionist.announce(entry);
             }
             receptionist
@@ -1670,9 +1754,9 @@ impl Receptionist {
                 .blip_pending
                 .lock()
                 .unwrap()
-                .remove(&label_owned);
+                .remove(&label);
         }));
-        blip_pending.insert(label.to_string(), handle);
+        blip_pending.insert(entry.label.clone(), handle);
     }
 
     /// Log that an actor is registered, and which groups it is in. Peers read

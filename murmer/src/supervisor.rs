@@ -314,6 +314,7 @@ mod tests {
         let guard = DeregisterGuard {
             receptionist: receptionist.clone(),
             label: "flood/test".to_string(),
+            life_id: 1,
             reason: exit_reason.clone(),
             groups: Arc::default(),
         };

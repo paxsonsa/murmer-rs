@@ -1,0 +1,293 @@
+//! Actors with a restart policy, and labels that are used twice, under the
+//! simulator.
+//!
+//! `registry_sync.rs` covers what other nodes see of a restart.
+#![cfg(feature = "sim")]
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use murmer::actor::ActorContext;
+use murmer::prelude::*;
+use murmer::{ActorFactory, BackoffConfig, RestartConfig, RestartPolicy, SimWorld};
+use serde::{Deserialize, Serialize};
+
+const LABEL: &str = "job";
+const FIRST_DELAY: Duration = Duration::from_millis(100);
+const LONG_ENOUGH: Duration = Duration::from_secs(300);
+
+// ---------------------------------------------------------------------------
+// The actor under test
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct Job;
+
+struct JobState {
+    name: String,
+    terminated: Vec<String>,
+}
+
+impl Actor for Job {
+    type State = JobState;
+
+    fn on_actor_terminated(&mut self, state: &mut JobState, event: &ActorTerminated) {
+        state
+            .terminated
+            .push(format!("{}: {:?}", event.label, event.reason));
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Message)]
+#[message(result = String, remote = "restart::Name")]
+struct Name;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Message)]
+#[message(result = (), remote = "restart::Crash")]
+struct Crash;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Message)]
+#[message(result = (), remote = "restart::CrashAfter")]
+struct CrashAfter {
+    millis: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Message)]
+#[message(result = (), remote = "restart::WatchJob")]
+struct WatchJob;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Message)]
+#[message(result = Vec<String>, remote = "restart::Terminated")]
+struct Terminated;
+
+#[handlers]
+impl Job {
+    #[handler]
+    fn name(&self, _ctx: &ActorContext<Self>, state: &mut JobState, _msg: Name) -> String {
+        state.name.clone()
+    }
+
+    #[handler]
+    fn crash(&self, _ctx: &ActorContext<Self>, _state: &mut JobState, _msg: Crash) {
+        panic!("crash requested by the test");
+    }
+
+    #[handler]
+    async fn crash_after(
+        &mut self,
+        ctx: &ActorContext<Self>,
+        _state: &mut JobState,
+        msg: CrashAfter,
+    ) {
+        let runtime = Arc::clone(ctx.receptionist().runtime());
+        runtime.sleep(Duration::from_millis(msg.millis)).await;
+        panic!("crash requested by the test");
+    }
+
+    #[handler]
+    fn watch_job(&self, ctx: &ActorContext<Self>, _state: &mut JobState, _msg: WatchJob) {
+        ctx.watch(LABEL);
+    }
+
+    #[handler]
+    fn terminated(
+        &self,
+        _ctx: &ActorContext<Self>,
+        state: &mut JobState,
+        _msg: Terminated,
+    ) -> Vec<String> {
+        std::mem::take(&mut state.terminated)
+    }
+}
+
+fn named(name: impl Into<String>) -> JobState {
+    JobState {
+        name: name.into(),
+        terminated: Vec::new(),
+    }
+}
+
+/// Names its actors `<name> 1`, `<name> 2` and so on.
+struct Jobs {
+    name: &'static str,
+    created: Arc<AtomicU32>,
+}
+
+impl ActorFactory for Jobs {
+    type Actor = Job;
+
+    fn create(&mut self) -> (Job, JobState) {
+        let n = self.created.fetch_add(1, Ordering::Relaxed) + 1;
+        (Job, named(format!("{} {n}", self.name)))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn config(policy: RestartPolicy) -> RestartConfig {
+    RestartConfig {
+        policy,
+        max_restarts: 5,
+        window: Duration::from_secs(60),
+        backoff: BackoffConfig {
+            initial: FIRST_DELAY,
+            max: Duration::from_secs(30),
+            multiplier: 2.0,
+        },
+    }
+}
+
+/// Start an actor that restarts, and return it with the number of times it was
+/// created.
+fn start(
+    world: &SimWorld,
+    name: &'static str,
+    policy: RestartPolicy,
+) -> (Endpoint<Job>, Arc<AtomicU32>) {
+    let created = Arc::new(AtomicU32::new(0));
+    let factory = Jobs {
+        name,
+        created: created.clone(),
+    };
+    let job = world
+        .system()
+        .start_with_config(LABEL, factory, config(policy));
+    (job, created)
+}
+
+/// The name of the actor that has the label now.
+fn who(world: &mut SimWorld) -> Option<String> {
+    let job = world.system().lookup::<Job>(LABEL)?;
+    Some(world.send(&job, Name).unwrap())
+}
+
+// ---------------------------------------------------------------------------
+// Stopping an actor that is between two lives
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_actor_stopped_during_the_delay_stays_stopped() {
+    let mut world = SimWorld::new(1);
+    let (job, created) = start(&world, "a", RestartPolicy::Transient);
+    let _ = world.send(&job, Crash);
+    world.advance(FIRST_DELAY / 2);
+
+    world.system().stop(LABEL);
+    world.advance(LONG_ENOUGH);
+
+    assert_eq!(who(&mut world), None);
+    assert_eq!(created.load(Ordering::Relaxed), 1);
+    assert!(world.send(&job, Name).is_err());
+}
+
+#[test]
+fn an_actor_deregistered_during_the_delay_stays_gone() {
+    let mut world = SimWorld::new(1);
+    let (job, _) = start(&world, "a", RestartPolicy::Transient);
+    let _ = world.send(&job, Crash);
+
+    world.system().receptionist().deregister(LABEL);
+    world.advance(LONG_ENOUGH);
+
+    assert_eq!(who(&mut world), None);
+}
+
+#[test]
+fn an_actor_that_crashes_after_it_was_told_to_stop_stays_stopped() {
+    let mut world = SimWorld::new(1);
+    let (job, _) = start(&world, "a", RestartPolicy::Transient);
+    let runtime = Arc::clone(world.system().receptionist().runtime());
+    runtime.spawn(Box::pin(async move {
+        let _ = job.send_async(CrashAfter { millis: 50 }).await;
+    }));
+    world.advance(Duration::from_millis(10));
+
+    // It's still working on the call, and will panic in it.
+    world.system().stop(LABEL);
+    world.advance(LONG_ENOUGH);
+
+    assert_eq!(who(&mut world), None);
+}
+
+/// `Permanent` comes back from a stop, so it has to come back from this one too.
+#[test]
+fn a_permanent_actor_comes_back_from_a_stop_during_the_delay() {
+    let mut world = SimWorld::new(1);
+    let (job, _) = start(&world, "a", RestartPolicy::Permanent);
+    let _ = world.send(&job, Crash);
+
+    world.system().stop(LABEL);
+    world.advance(FIRST_DELAY);
+
+    assert_eq!(who(&mut world).as_deref(), Some("a 2"));
+}
+
+// ---------------------------------------------------------------------------
+// Using a label twice
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_actor_started_during_the_delay_keeps_the_label() {
+    for policy in [RestartPolicy::Transient, RestartPolicy::Permanent] {
+        let mut world = SimWorld::new(1);
+        let (old, created) = start(&world, "a", policy);
+        let _ = world.send(&old, Crash);
+        world.advance(FIRST_DELAY / 2);
+
+        let _new = world.system().start(LABEL, Job, named("b"));
+        world.advance(LONG_ENOUGH);
+
+        assert_eq!(who(&mut world).as_deref(), Some("b"), "{policy:?}");
+        assert_eq!(created.load(Ordering::Relaxed), 1, "{policy:?}");
+        assert!(world.send(&old, Name).is_err(), "{policy:?}");
+    }
+}
+
+#[test]
+fn a_replacement_restarts_by_its_own_policy() {
+    let mut world = SimWorld::new(1);
+    let (old, _) = start(&world, "a", RestartPolicy::Permanent);
+    let _ = world.send(&old, Crash);
+    let (new, _) = start(&world, "b", RestartPolicy::Transient);
+    world.advance(LONG_ENOUGH);
+    assert_eq!(who(&mut world).as_deref(), Some("b 1"));
+
+    let _ = world.send(&new, Crash);
+    world.advance(FIRST_DELAY);
+    assert_eq!(who(&mut world).as_deref(), Some("b 2"));
+
+    let _ = world.send(&new, Crash);
+    world.system().stop(LABEL);
+    world.advance(LONG_ENOUGH);
+    assert_eq!(who(&mut world), None);
+}
+
+#[test]
+fn starting_an_actor_with_a_label_in_use_replaces_the_old_one() {
+    for policy in [
+        RestartPolicy::Temporary,
+        RestartPolicy::Transient,
+        RestartPolicy::Permanent,
+    ] {
+        let mut world = SimWorld::new(1);
+        let (old, _) = start(&world, "a", policy);
+        assert_eq!(who(&mut world).as_deref(), Some("a 1"));
+        let watcher = world.system().start("watcher", Job, named("watcher"));
+        world.send(&watcher, WatchJob).unwrap();
+
+        let new = world.system().start(LABEL, Job, named("b"));
+        world.advance(LONG_ENOUGH);
+
+        assert_eq!(who(&mut world).as_deref(), Some("b"), "{policy:?}");
+        assert_eq!(world.send(&new, Name).unwrap(), "b", "{policy:?}");
+        assert!(world.send(&old, Name).is_err(), "{policy:?}");
+        assert_eq!(
+            world.send(&watcher, Terminated).unwrap(),
+            ["job: Stopped"],
+            "{policy:?}"
+        );
+    }
+}
