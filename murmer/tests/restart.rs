@@ -223,6 +223,34 @@ fn an_actor_that_crashes_after_it_was_told_to_stop_stays_stopped() {
     assert_eq!(who(&mut world), None);
 }
 
+#[test]
+fn an_actor_stopped_while_it_is_being_made_again_stays_stopped() {
+    struct StoppedInCreate(Receptionist, u32);
+
+    impl ActorFactory for StoppedInCreate {
+        type Actor = Job;
+
+        fn create(&mut self) -> (Job, JobState) {
+            self.1 += 1;
+            if self.1 == 2 {
+                self.0.stop(LABEL);
+            }
+            (Job, named("a"))
+        }
+    }
+
+    let mut world = SimWorld::new(1);
+    let factory = StoppedInCreate(world.system().receptionist().clone(), 0);
+    let job = world
+        .system()
+        .start_with_config(LABEL, factory, config(RestartPolicy::Transient));
+    let _ = world.send(&job, Crash);
+    world.advance(LONG_ENOUGH);
+
+    assert_eq!(who(&mut world), None);
+    assert!(world.send(&job, Name).is_err());
+}
+
 /// `Permanent` comes back from a stop, so it has to come back from this one too.
 #[test]
 fn a_permanent_actor_comes_back_from_a_stop_during_the_delay() {

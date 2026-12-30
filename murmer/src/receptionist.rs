@@ -356,6 +356,17 @@ struct RestartTicket {
     _valid: oneshot::Sender<()>,
 }
 
+impl RestartTicket {
+    fn new(policy: &RestartPolicy) -> (Self, TicketHolder) {
+        let (tx, rx) = oneshot::channel();
+        let ticket = Self {
+            ends_on_stop: !should_restart(policy, &TerminationReason::Stopped),
+            _valid: tx,
+        };
+        (ticket, TicketHolder(rx))
+    }
+}
+
 /// The restart loop's side of a [`RestartTicket`].
 struct TicketHolder(oneshot::Receiver<()>);
 
@@ -851,15 +862,8 @@ impl Receptionist {
         let (mut actor, mut state) = factory.create();
         let (entry, mut life) =
             self.new_life::<F::Actor>(label, visibility, &mailbox_tx, &dispatch_tx);
-        let (valid, ticket) = oneshot::channel();
-        let mut ticket = TicketHolder(ticket);
-        self.register_local(
-            entry,
-            Some(RestartTicket {
-                ends_on_stop: !should_restart(&config.policy, &TerminationReason::Stopped),
-                _valid: valid,
-            }),
-        );
+        let (registered_ticket, mut ticket) = RestartTicket::new(&config.policy);
+        self.register_local(entry, Some(registered_ticket));
 
         let receptionist = self.clone();
         let label = label.to_string();
