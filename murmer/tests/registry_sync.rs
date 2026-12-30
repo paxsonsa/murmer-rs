@@ -426,6 +426,30 @@ fn a_pool_sends_work_to_other_nodes() {
 }
 
 #[test]
+fn other_nodes_follow_a_label_to_the_actor_that_took_it_over() {
+    let mut cluster = trio(1);
+    let mut watched = cluster
+        .system("node-b")
+        .receptionist()
+        .watched_listing(group());
+    start(&cluster, "node-a", "svc/a");
+    join(&cluster, "node-a", "svc/a", group());
+    cluster.advance(ONE_SYNC);
+    assert_eq!(changes(&mut watched), ["+svc/a"]);
+    assert_eq!(ask(&mut cluster, "node-b", "svc/a"), "node-a");
+
+    let replacement = service("the replacement");
+    let host = cluster.system("node-a").receptionist();
+    let _ = host.start("svc/a", Service, replacement);
+    cluster.advance(ONE_SYNC);
+    assert_eq!(ask(&mut cluster, "node-a", "svc/a"), "the replacement");
+    assert_eq!(ask(&mut cluster, "node-b", "svc/a"), "the replacement");
+
+    // It didn't check in, so it isn't in the old one's group.
+    assert_eq!(changes(&mut watched), ["-svc/a"]);
+}
+
+#[test]
 fn a_group_loses_actors_that_stop_or_whose_node_is_gone() {
     let mut cluster = trio(1);
     let mut watched = cluster
