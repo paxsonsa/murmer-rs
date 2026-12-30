@@ -28,7 +28,6 @@ use tokio::sync::{mpsc, oneshot};
 use crate::actor::{Actor, ActorContext, RemoteDispatch};
 use crate::instrument;
 use crate::lifecycle::{RestartPolicy, SystemSignal, TerminationReason};
-use crate::receptionist::DeregisterGuard;
 use crate::wire::{DispatchRequest, EnvelopeProxy, RemoteResponse};
 
 /// Consecutive local mailbox messages processed before the dispatch channel
@@ -49,7 +48,6 @@ pub(crate) async fn run_supervisor<A>(
     mut shutdown_rx: oneshot::Receiver<()>,
     mut system_rx: mpsc::UnboundedReceiver<SystemSignal>,
     exit_reason: Arc<Mutex<TerminationReason>>,
-    _deregister_guard: DeregisterGuard,
 ) -> (
     mpsc::UnboundedReceiver<Box<dyn EnvelopeProxy<A>>>,
     mpsc::UnboundedReceiver<DispatchRequest>,
@@ -165,17 +163,16 @@ where
         }
     }
     // Fault-injection seam. The loop has exited — this actor no longer serves
-    // messages — but its `DeregisterGuard` has not fired, so it is still in the
-    // receptionist: `lookup` finds it, listings include it, watches are silent.
+    // messages — but the caller still has its `DeregisterGuard`, so it is still in
+    // the receptionist: `lookup` finds it, listings include it, watches are silent.
     // Awaiting here holds the actor in that "accepted its stop, not yet gone"
-    // state, which is zero-width otherwise (deregistration rides on a
-    // synchronous `Drop`) and therefore untestable. `None` in production.
+    // state, which is zero-width otherwise (deregistration is synchronous) and
+    // therefore untestable. `None` in production.
     if let Some(hook) = ctx.receptionist.terminate_hook() {
         let reason = exit_reason.lock().unwrap().clone();
         hook.before_deregister(&ctx.label, &reason).await;
     }
 
-    // _deregister_guard is dropped here → calls receptionist.deregister_with_reason(label, reason)
     (mailbox_rx, dispatch_rx)
 }
 
@@ -311,13 +308,6 @@ mod tests {
         let (system_tx, system_rx) = mpsc::unbounded_channel::<SystemSignal>();
         let exit_reason = Arc::new(Mutex::new(TerminationReason::Stopped));
 
-        let guard = DeregisterGuard {
-            receptionist: receptionist.clone(),
-            label: "flood/test".to_string(),
-            life_id: 1,
-            reason: exit_reason.clone(),
-            groups: Arc::default(),
-        };
         let ctx = ActorContext {
             label: "flood/test".to_string(),
             node_id: "local".to_string(),
@@ -366,7 +356,6 @@ mod tests {
             shutdown_rx,
             system_rx,
             exit_reason,
-            guard,
         )
         .await;
 

@@ -75,6 +75,8 @@ let endpoint = receptionist.start_with_config(
 
 The `max_restarts` and `window` fields prevent infinite restart loops. If the actor exceeds the restart limit within the time window, the supervisor gives up and the actor is permanently stopped. This prevents a persistent bug from consuming all your resources.
 
+When the supervisor gives up, watchers on the same node get `RestartLimitExceeded`. For each crash before that they get `Panicked`. A watch only fires once, so to hear about the end you have to watch the actor again after its last restart. Watchers on other nodes always get `Stopped`, because nodes don't tell each other why an actor ended.
+
 ### Exponential backoff
 
 The `BackoffConfig` controls the delay between restarts:
@@ -150,9 +152,9 @@ It is a fault-injection seam. Do not do real work in it. It runs on the
 supervisor's task and holds the registry entry for as long as it stays pending,
 so a hook that never completes leaks the entry. It fires for every actor
 terminating on the node, including murmer's internal ones, so a hook aimed at one
-actor has to filter on the label it is handed. It does not fire on the
-restart-limit-exceeded path, where the receptionist deregisters directly instead
-of through a supervisor exit.
+actor has to filter on the label it is handed. The reason it gets is why the
+supervisor ended, so it's a panic even when the watches then fire with
+`RestartLimitExceeded`.
 
 See [Extending Simulation](./simulation-extending.md) for a worked example that
 holds one named actor in that state for five seconds of virtual time.

@@ -292,26 +292,52 @@ pub(crate) struct DeregisterGuard {
     pub(crate) label: String,
     pub(crate) life_id: u64,
     pub(crate) reason: Arc<Mutex<TerminationReason>>,
-    /// Filled in on drop with the groups the actor was in, so that a restart can
-    /// put it back.
-    pub(crate) groups: Arc<Mutex<Vec<ErasedReceptionKey>>>,
+}
+
+impl DeregisterGuard {
+    /// Deregister the actor now. Returns the groups it was in, so that a restart
+    /// can put it back.
+    fn deregister(self) -> Vec<ErasedReceptionKey> {
+        // Dropping `self` tries again and finds nothing.
+        self.remove_entry()
+    }
+
+    fn remove_entry(&self) -> Vec<ErasedReceptionKey> {
+        let reason = self.reason.lock().unwrap().clone();
+        self.receptionist.remove_entry(&self.label, reason, |entry| {
+            matches!(entry.location, EntryLocation::Local { life_id, .. } if life_id == self.life_id)
+        })
+    }
 }
 
 impl Drop for DeregisterGuard {
     fn drop(&mut self) {
-        let reason = self.reason.lock().unwrap().clone();
-        let groups = self.receptionist.remove_entry(&self.label, reason, |entry| {
-            matches!(entry.location, EntryLocation::Local { life_id, .. } if life_id == self.life_id)
-        });
-        *self.groups.lock().unwrap() = groups;
+        self.remove_entry();
     }
 }
 
-type Mailbox<A> = mpsc::UnboundedReceiver<Box<dyn EnvelopeProxy<A>>>;
-type DispatchQueue = mpsc::UnboundedReceiver<DispatchRequest>;
+/// Where a local actor's calls wait for it. The queues outlive a restart.
+pub(crate) struct Queues<A: Actor + 'static> {
+    mailbox: mpsc::UnboundedReceiver<Box<dyn EnvelopeProxy<A>>>,
+    dispatch: mpsc::UnboundedReceiver<DispatchRequest>,
+}
+
+impl<A: Actor + 'static> Queues<A> {
+    /// Fail the calls that the actor didn't get to.
+    ///
+    /// Dropping the queues does the same, except for a call that is being sent at
+    /// that very moment. It can land in the queue afterwards, and then its caller
+    /// waits forever. `recv` returns `None` only when there are no such calls left.
+    async fn close(mut self) {
+        self.mailbox.close();
+        self.dispatch.close();
+        while self.mailbox.recv().await.is_some() {}
+        while self.dispatch.recv().await.is_some() {}
+    }
+}
 
 /// One life of a local actor, from being registered to stopping or crashing.
-struct Life<A: Actor + 'static> {
+pub(crate) struct Life<A: Actor + 'static> {
     ctx: ActorContext<A>,
     shutdown_rx: oneshot::Receiver<()>,
     system_rx: mpsc::UnboundedReceiver<SystemSignal>,
@@ -320,30 +346,38 @@ struct Life<A: Actor + 'static> {
 }
 
 impl<A: Actor + RemoteDispatch + 'static> Life<A> {
-    /// Run the actor until it ends. Returns its queues, for the next life, and
-    /// why it ended.
+    pub(crate) fn runtime(&self) -> Arc<dyn Runtime> {
+        self.ctx.receptionist.runtime().clone()
+    }
+
+    /// Run an actor that doesn't restart.
+    pub(crate) async fn run_once(self, actor: A, state: A::State, queues: Queues<A>) {
+        let (queues, guard) = self.run(actor, state, queues).await;
+        drop(guard);
+        queues.close().await;
+    }
+
+    /// Run the actor until it ends. It stays registered for as long as the caller
+    /// keeps the guard, which also has the reason.
     async fn run(
         self,
         actor: A,
         state: A::State,
-        mailbox_rx: Mailbox<A>,
-        dispatch_rx: DispatchQueue,
-    ) -> (Mailbox<A>, DispatchQueue, TerminationReason) {
-        let exit_reason = self.exit_reason.clone();
-        let (mailbox_rx, dispatch_rx) = run_supervisor(
+        queues: Queues<A>,
+    ) -> (Queues<A>, DeregisterGuard) {
+        let guard = self.guard;
+        let (mailbox, dispatch) = run_supervisor(
             actor,
             state,
             self.ctx,
-            mailbox_rx,
-            dispatch_rx,
+            queues.mailbox,
+            queues.dispatch,
             self.shutdown_rx,
             self.system_rx,
             self.exit_reason,
-            self.guard,
         )
         .await;
-        let reason = exit_reason.lock().unwrap().clone();
-        (mailbox_rx, dispatch_rx, reason)
+        (Queues { mailbox, dispatch }, guard)
     }
 }
 
@@ -605,14 +639,15 @@ impl Receptionist {
     where
         A: Actor + RemoteDispatch + 'static,
     {
-        let (mailbox_tx, mailbox_rx) = mpsc::unbounded_channel();
-        let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
+        let (mailbox_tx, mailbox) = mpsc::unbounded_channel();
+        let (dispatch_tx, dispatch) = mpsc::unbounded_channel();
+        let queues = Queues { mailbox, dispatch };
         let (entry, life) = self.new_life::<A>(label, visibility, &mailbox_tx, &dispatch_tx);
         self.register_local(entry, None);
 
-        self.inner.runtime.spawn(Box::pin(async move {
-            life.run(actor, state, mailbox_rx, dispatch_rx).await;
-        }));
+        self.inner
+            .runtime
+            .spawn(Box::pin(life.run_once(actor, state, queues)));
 
         Endpoint::local(mailbox_tx)
     }
@@ -668,7 +703,6 @@ impl Receptionist {
                 label: label.to_string(),
                 life_id,
                 reason: exit_reason,
-                groups: Arc::default(),
             },
         };
         (entry, life)
@@ -737,25 +771,15 @@ impl Receptionist {
     where
         A: Actor + RemoteDispatch + 'static,
     {
-        let (mailbox_tx, mailbox_rx) = mpsc::unbounded_channel();
-        let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
+        let (mailbox_tx, mailbox) = mpsc::unbounded_channel();
+        let (dispatch_tx, dispatch) = mpsc::unbounded_channel();
         let (entry, life) =
             self.new_life::<A>(label, Visibility::Internal, &mailbox_tx, &dispatch_tx);
         self.register_local(entry, None);
 
-        // The ReadyHandle owns the deregister guard until start() hands it to
-        // the supervisor task, so dropping the handle deregisters the actor.
-        let ready = ReadyHandle::new(
-            actor,
-            state,
-            life.ctx,
-            mailbox_rx,
-            dispatch_rx,
-            life.shutdown_rx,
-            life.system_rx,
-            life.exit_reason,
-            life.guard,
-        );
+        // The deregister guard is part of the actor's life, so dropping the
+        // handle without starting it deregisters the actor.
+        let ready = ReadyHandle::new(actor, state, life, Queues { mailbox, dispatch });
 
         (Endpoint::local(mailbox_tx), ready)
     }
@@ -858,8 +882,9 @@ impl Receptionist {
         visibility: Visibility,
     ) -> Endpoint<F::Actor> {
         // The two queues outlive a restart, so endpoints keep working.
-        let (mailbox_tx, mut mailbox_rx) = mpsc::unbounded_channel();
-        let (dispatch_tx, mut dispatch_rx) = mpsc::unbounded_channel();
+        let (mailbox_tx, mailbox) = mpsc::unbounded_channel();
+        let (dispatch_tx, dispatch) = mpsc::unbounded_channel();
+        let mut queues = Queues { mailbox, dispatch };
         let endpoint = Endpoint::local(mailbox_tx.clone());
 
         let (mut actor, mut state) = factory.create();
@@ -881,10 +906,9 @@ impl Receptionist {
 
             loop {
                 let started = runtime.now();
-                let groups = life.guard.groups.clone();
-                let reason;
-                (mailbox_rx, dispatch_rx, reason) =
-                    life.run(actor, state, mailbox_rx, dispatch_rx).await;
+                let guard;
+                (queues, guard) = life.run(actor, state, queues).await;
+                let reason = guard.reason.lock().unwrap().clone();
                 if !should_restart(&config.policy, &reason) || !ticket.is_valid() {
                     break;
                 }
@@ -906,28 +930,17 @@ impl Receptionist {
                 // Check if we've exceeded the restart limit
                 if restart_times.len() >= config.max_restarts as usize {
                     instrument::actor_restart_limit_exceeded(std::any::type_name::<F::Actor>());
-                    // The previous life's guard already removed the entry.
-                    // Re-register briefly so that removing it can fire watches.
-                    let (entry, _) = receptionist.new_life::<F::Actor>(
-                        &label,
-                        visibility,
-                        &mailbox_tx,
-                        &dispatch_tx,
+                    tracing::error!(
+                        "Actor {label} ended again after {} restarts within {:?}, giving up: {reason:?}",
+                        restart_times.len(),
+                        config.window,
                     );
-                    let mut entries = receptionist.inner.entries.lock().unwrap();
-                    if ticket.is_valid() {
-                        entries.insert(label.clone(), entry);
-                        receptionist.remove_locked(
-                            &mut entries,
-                            &label,
-                            TerminationReason::RestartLimitExceeded,
-                            |_| true,
-                        );
-                    }
+                    *guard.reason.lock().unwrap() = TerminationReason::RestartLimitExceeded;
                     break;
                 }
 
                 restart_times.push_back(now);
+                let groups = guard.deregister();
 
                 // Apply backoff delay
                 tokio::select! {
@@ -953,22 +966,25 @@ impl Receptionist {
                 if !ticket.is_valid() {
                     break;
                 }
-                for key in groups.lock().unwrap().drain(..) {
+                for key in groups {
                     receptionist.add_to_group(&mut entry, &key.id);
                 }
-                // The previous life's guard announced a Remove, so peers have
-                // dropped this actor. This announces it again.
+                // Peers dropped the actor when it was deregistered, so this
+                // announces it again.
                 receptionist.insert_local(&mut entries, entry);
                 instrument::actor_restarted(std::any::type_name::<F::Actor>());
             }
 
             // The actor is gone for good. If the ticket isn't valid, the one in
             // the registry belongs to another actor.
-            let _entries = receptionist.inner.entries.lock().unwrap();
-            if ticket.is_valid() {
-                let mut tickets = receptionist.inner.restart_tickets.lock().unwrap();
-                tickets.remove(&label);
+            {
+                let _entries = receptionist.inner.entries.lock().unwrap();
+                if ticket.is_valid() {
+                    let mut tickets = receptionist.inner.restart_tickets.lock().unwrap();
+                    tickets.remove(&label);
+                }
             }
+            queues.close().await;
         }));
 
         endpoint

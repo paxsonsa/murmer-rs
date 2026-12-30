@@ -364,6 +364,39 @@ fn an_actor_that_crashes_now_and_then_always_waits_the_first_delay() {
 }
 
 // ---------------------------------------------------------------------------
+// Giving up
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_watcher_can_tell_a_crash_from_giving_up() {
+    let mut world = SimWorld::new(1);
+    let mut events = world.system().subscribe_events();
+    let (job, _) = start(&world, "a", RestartPolicy::Transient);
+    let watcher = world.system().start("watcher", Job, named("watcher"));
+
+    let mut heard = Vec::new();
+    for _ in 0..6 {
+        world.send(&watcher, WatchJob).unwrap();
+        let _ = world.send(&job, Crash);
+        world.advance(Duration::from_secs(5));
+        heard.extend(world.send(&watcher, Terminated).unwrap());
+    }
+    let crash = r#"job: Panicked("crash requested by the test")"#;
+    assert_eq!(heard[..5], [crash; 5]);
+    assert_eq!(heard[5..], ["job: RestartLimitExceeded"]);
+    assert_eq!(who(&mut world), None);
+
+    // It left once for every time it was started.
+    let of_job: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            ActorEvent::Registered { label, .. } => (label == LABEL).then_some("started"),
+            ActorEvent::Deregistered { label, .. } => (label == LABEL).then_some("left"),
+        })
+        .collect();
+    assert_eq!(of_job, ["started", "left"].repeat(6));
+}
+
+// ---------------------------------------------------------------------------
 // Visibility
 // ---------------------------------------------------------------------------
 

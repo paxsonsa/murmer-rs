@@ -24,7 +24,7 @@ use crate::receptionist::RemoteCaller;
 use crate::runtime::{Runtime, TokioRuntime};
 use crate::{
     Actor, DispatchRequest, Endpoint, Listing, ReceptionKey, Receptionist, ReceptionistConfig,
-    RemoteDispatch, RemoteInvocation,
+    RemoteDispatch, RemoteInvocation, RemoteResponse,
 };
 
 use config::{ClusterConfig, NodeClass, NodeIdentity};
@@ -1136,18 +1136,16 @@ async fn dispatch_and_respond(
         return false;
     }
 
-    match resp_rx.await {
-        Ok(response) => {
-            let frame = framing::encode_response_frame(response.call_id, &response.result);
-            if let Err(e) = send.write_all(&frame).await {
-                tracing::warn!("Failed to send response for {actor_label}: {e}");
-                return false;
-            }
-        }
-        Err(_) => {
-            tracing::warn!("Response channel dropped for {actor_label}");
-            // Keep stream open — actor may have been restarted
-        }
+    let response = resp_rx.await.unwrap_or_else(|_| {
+        // The actor ended before it got to this call. Tell the caller, or it would
+        // wait forever. Keep stream open — actor may have been restarted
+        tracing::warn!("Response channel dropped for {actor_label}");
+        RemoteResponse::dropped(decoded.call_id)
+    });
+    let frame = framing::encode_response_frame(response.call_id, &response.result);
+    if let Err(e) = send.write_all(&frame).await {
+        tracing::warn!("Failed to send response for {actor_label}: {e}");
+        return false;
     }
 
     true

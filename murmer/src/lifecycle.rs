@@ -253,9 +253,9 @@ pub trait ActorFactory: Send + 'static {
 /// It fires on every terminating actor on the node, including murmer's internal
 /// ones, so a hook that only wants one actor must filter on `label`.
 ///
-/// It does *not* fire on the restart-limit-exceeded path
-/// (`TerminationReason::RestartLimitExceeded`), where the receptionist
-/// deregisters directly rather than through a supervisor exit.
+/// The reason it gets is why the supervisor ended. If that was a crash and the
+/// restart policy gives up on the actor, the watches fire with
+/// [`TerminationReason::RestartLimitExceeded`] afterwards.
 ///
 /// # Examples
 ///

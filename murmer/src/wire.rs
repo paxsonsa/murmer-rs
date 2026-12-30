@@ -77,6 +77,21 @@ pub struct RemoteResponse {
     pub result: Result<Vec<u8>, String>,
 }
 
+impl RemoteResponse {
+    /// The answer to a call that the actor ended without answering. It crosses the
+    /// wire as text, like every other error.
+    pub(crate) fn dropped(call_id: u64) -> Self {
+        Self {
+            call_id,
+            result: Err(SendError::ResponseDropped.to_string()),
+        }
+    }
+
+    fn is_dropped(&self) -> bool {
+        matches!(&self.result, Err(e) if *e == SendError::ResponseDropped.to_string())
+    }
+}
+
 /// Internal: routes an incoming remote invocation to a local actor's supervisor.
 ///
 /// # Examples
@@ -363,7 +378,11 @@ impl ResponseRegistry {
         if let Some(tx) = map.remove(&response.call_id) {
             instrument::inflight_calls_set(map.len() as f64);
             drop(map);
-            let _ = tx.send(response);
+            // Without a response, the caller gets `ResponseDropped`, the same as
+            // on the actor's own node.
+            if !response.is_dropped() {
+                let _ = tx.send(response);
+            }
         }
     }
 
