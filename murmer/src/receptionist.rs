@@ -298,6 +298,46 @@ impl Drop for DeregisterGuard {
     }
 }
 
+type Mailbox<A> = mpsc::UnboundedReceiver<Box<dyn EnvelopeProxy<A>>>;
+type DispatchQueue = mpsc::UnboundedReceiver<DispatchRequest>;
+
+/// One life of a local actor, from being registered to stopping or crashing.
+struct Life<A: Actor + 'static> {
+    ctx: ActorContext<A>,
+    shutdown_rx: oneshot::Receiver<()>,
+    system_rx: mpsc::UnboundedReceiver<SystemSignal>,
+    exit_reason: Arc<Mutex<TerminationReason>>,
+    guard: DeregisterGuard,
+}
+
+impl<A: Actor + RemoteDispatch + 'static> Life<A> {
+    /// Run the actor until it ends. Returns its queues, for the next life, and
+    /// why it ended.
+    async fn run(
+        self,
+        actor: A,
+        state: A::State,
+        mailbox_rx: Mailbox<A>,
+        dispatch_rx: DispatchQueue,
+    ) -> (Mailbox<A>, DispatchQueue, TerminationReason) {
+        let exit_reason = self.exit_reason.clone();
+        let (mailbox_rx, dispatch_rx) = run_supervisor(
+            actor,
+            state,
+            self.ctx,
+            mailbox_rx,
+            dispatch_rx,
+            self.shutdown_rx,
+            self.system_rx,
+            self.exit_reason,
+            self.guard,
+        )
+        .await;
+        let reason = exit_reason.lock().unwrap().clone();
+        (mailbox_rx, dispatch_rx, reason)
+    }
+}
+
 /// Pending listing notification for delayed flush.
 struct PendingListingNotification {
     label: String,
@@ -465,82 +505,7 @@ impl Receptionist {
     where
         A: Actor + RemoteDispatch + 'static,
     {
-        let (mailbox_tx, mailbox_rx) = mpsc::unbounded_channel::<Box<dyn EnvelopeProxy<A>>>();
-        let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel::<DispatchRequest>();
-        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-        let (system_tx, system_rx) = mpsc::unbounded_channel::<SystemSignal>();
-
-        let exit_reason = Arc::new(Mutex::new(TerminationReason::Stopped));
-
-        // Create deregister guard for auto-cleanup on supervisor exit
-        let guard = DeregisterGuard {
-            receptionist: self.clone(),
-            label: label.to_string(),
-            reason: exit_reason.clone(),
-            groups: Arc::default(),
-        };
-
-        // Build the actor context
-        let ctx = ActorContext {
-            label: label.to_string(),
-            node_id: self.inner.config.node_id.clone(),
-            mailbox_tx: mailbox_tx.clone(),
-            receptionist: self.clone(),
-            system_tx,
-            reply_token: std::sync::Mutex::new(None),
-        };
-
-        // Spawn the supervisor task
-        self.inner.runtime.spawn(Box::pin(async move {
-            let _ = run_supervisor(
-                actor,
-                state,
-                ctx,
-                mailbox_rx,
-                dispatch_rx,
-                shutdown_rx,
-                system_rx,
-                exit_reason,
-                guard,
-            )
-            .await;
-        }));
-
-        // Create the user's endpoint
-        let endpoint = Endpoint::local(mailbox_tx.clone());
-
-        // Register in the receptionist
-        let entry = ActorEntry {
-            label: label.to_string(),
-            type_id: TypeId::of::<A>(),
-            actor_type_name: std::any::type_name::<A>().to_string(),
-            location: EntryLocation::Local {
-                endpoint_factory: Box::new(LocalEndpointFactory { mailbox_tx }),
-                dispatch_tx,
-                shutdown_tx: Some(shutdown_tx),
-            },
-            keys: Vec::new(),
-            node_id: self.inner.config.node_id.clone(),
-            visibility: Visibility::Internal,
-        };
-        self.inner
-            .entries
-            .lock()
-            .unwrap()
-            .insert(label.to_string(), entry);
-
-        // Record in oplog (respects blip window if configured)
-        self.record_register_op(label);
-
-        instrument::actor_started(std::any::type_name::<A>());
-        instrument::receptionist_registration();
-        self.emit(ActorEvent::Registered {
-            label: label.to_string(),
-            actor_type: std::any::type_name::<A>().to_string(),
-            visibility: Visibility::Internal,
-        });
-
-        endpoint
+        self.start_with_visibility(label, actor, state, Visibility::Internal)
     }
 
     /// Start a public actor visible to Edge clients and all cluster members.
@@ -589,76 +554,96 @@ impl Receptionist {
     where
         A: Actor + RemoteDispatch + 'static,
     {
-        let (mailbox_tx, mailbox_rx) = mpsc::unbounded_channel::<Box<dyn EnvelopeProxy<A>>>();
-        let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel::<DispatchRequest>();
-        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-        let (system_tx, system_rx) = mpsc::unbounded_channel::<SystemSignal>();
-
-        let exit_reason = Arc::new(Mutex::new(TerminationReason::Stopped));
-
-        let guard = DeregisterGuard {
-            receptionist: self.clone(),
-            label: label.to_string(),
-            reason: exit_reason.clone(),
-            groups: Arc::default(),
-        };
-
-        let ctx = ActorContext {
-            label: label.to_string(),
-            node_id: self.inner.config.node_id.clone(),
-            mailbox_tx: mailbox_tx.clone(),
-            receptionist: self.clone(),
-            system_tx,
-            reply_token: std::sync::Mutex::new(None),
-        };
+        let (mailbox_tx, mailbox_rx) = mpsc::unbounded_channel();
+        let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
+        let (entry, life) = self.new_life::<A>(label, visibility, &mailbox_tx, &dispatch_tx);
+        self.register_local(entry);
 
         self.inner.runtime.spawn(Box::pin(async move {
-            let _ = run_supervisor(
-                actor,
-                state,
-                ctx,
-                mailbox_rx,
-                dispatch_rx,
-                shutdown_rx,
-                system_rx,
-                exit_reason,
-                guard,
-            )
-            .await;
+            life.run(actor, state, mailbox_rx, dispatch_rx).await;
         }));
 
-        let endpoint = Endpoint::local(mailbox_tx.clone());
+        Endpoint::local(mailbox_tx)
+    }
+
+    /// Make the registry entry for a local actor, and what its supervisor needs
+    /// to run it. An actor that restarts gets a new pair each time, for the same
+    /// two queues.
+    fn new_life<A>(
+        &self,
+        label: &str,
+        visibility: Visibility,
+        mailbox_tx: &mpsc::UnboundedSender<Box<dyn EnvelopeProxy<A>>>,
+        dispatch_tx: &mpsc::UnboundedSender<DispatchRequest>,
+    ) -> (ActorEntry, Life<A>)
+    where
+        A: Actor + RemoteDispatch + 'static,
+    {
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let (system_tx, system_rx) = mpsc::unbounded_channel();
+        let exit_reason = Arc::new(Mutex::new(TerminationReason::Stopped));
 
         let entry = ActorEntry {
             label: label.to_string(),
             type_id: TypeId::of::<A>(),
             actor_type_name: std::any::type_name::<A>().to_string(),
             location: EntryLocation::Local {
-                endpoint_factory: Box::new(LocalEndpointFactory { mailbox_tx }),
-                dispatch_tx,
+                endpoint_factory: Box::new(LocalEndpointFactory {
+                    mailbox_tx: mailbox_tx.clone(),
+                }),
+                dispatch_tx: dispatch_tx.clone(),
                 shutdown_tx: Some(shutdown_tx),
             },
             keys: Vec::new(),
             node_id: self.inner.config.node_id.clone(),
             visibility,
         };
+        let life = Life {
+            ctx: ActorContext {
+                label: label.to_string(),
+                node_id: self.inner.config.node_id.clone(),
+                mailbox_tx: mailbox_tx.clone(),
+                receptionist: self.clone(),
+                system_tx,
+                reply_token: std::sync::Mutex::new(None),
+            },
+            shutdown_rx,
+            system_rx,
+            exit_reason: exit_reason.clone(),
+            guard: DeregisterGuard {
+                receptionist: self.clone(),
+                label: label.to_string(),
+                reason: exit_reason,
+                groups: Arc::default(),
+            },
+        };
+        (entry, life)
+    }
+
+    /// Put a local actor in the registry and announce it.
+    fn register_local(&self, entry: ActorEntry) {
+        instrument::actor_started(&entry.actor_type_name);
+        self.insert_local_entry(entry);
+    }
+
+    fn insert_local_entry(&self, entry: ActorEntry) {
+        let label = entry.label.clone();
+        let registered = ActorEvent::Registered {
+            label: label.clone(),
+            actor_type: entry.actor_type_name.clone(),
+            visibility: entry.visibility,
+        };
         self.inner
             .entries
             .lock()
             .unwrap()
-            .insert(label.to_string(), entry);
+            .insert(label.clone(), entry);
 
-        self.record_register_op(label);
+        // Record in oplog (respects blip window if configured)
+        self.record_register_op(&label);
 
-        instrument::actor_started(std::any::type_name::<A>());
         instrument::receptionist_registration();
-        self.emit(ActorEvent::Registered {
-            label: label.to_string(),
-            actor_type: std::any::type_name::<A>().to_string(),
-            visibility,
-        });
-
-        endpoint
+        self.emit(registered);
     }
 
     /// Prepare a local actor for deferred start.
@@ -688,80 +673,27 @@ impl Receptionist {
     where
         A: Actor + RemoteDispatch + 'static,
     {
-        let (mailbox_tx, mailbox_rx) = mpsc::unbounded_channel::<Box<dyn EnvelopeProxy<A>>>();
-        let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel::<DispatchRequest>();
-        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-        let (system_tx, system_rx) = mpsc::unbounded_channel::<SystemSignal>();
+        let (mailbox_tx, mailbox_rx) = mpsc::unbounded_channel();
+        let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
+        let (entry, life) =
+            self.new_life::<A>(label, Visibility::Internal, &mailbox_tx, &dispatch_tx);
+        self.register_local(entry);
 
-        let exit_reason = Arc::new(Mutex::new(TerminationReason::Stopped));
-
-        // Create deregister guard — owned by ReadyHandle initially.
-        // If ReadyHandle is dropped without start(), this fires and deregisters.
-        // If start() is called, ownership transfers to the supervisor task.
-        let guard = DeregisterGuard {
-            receptionist: self.clone(),
-            label: label.to_string(),
-            reason: exit_reason.clone(),
-            groups: Arc::default(),
-        };
-
-        // Build the actor context
-        let ctx = ActorContext {
-            label: label.to_string(),
-            node_id: self.inner.config.node_id.clone(),
-            mailbox_tx: mailbox_tx.clone(),
-            receptionist: self.clone(),
-            system_tx,
-            reply_token: std::sync::Mutex::new(None),
-        };
-
-        // Create the user's endpoint
-        let endpoint = Endpoint::local(mailbox_tx.clone());
-
-        // Register in the receptionist (same as start())
-        let entry = ActorEntry {
-            label: label.to_string(),
-            type_id: TypeId::of::<A>(),
-            actor_type_name: std::any::type_name::<A>().to_string(),
-            location: EntryLocation::Local {
-                endpoint_factory: Box::new(LocalEndpointFactory { mailbox_tx }),
-                dispatch_tx,
-                shutdown_tx: Some(shutdown_tx),
-            },
-            keys: Vec::new(),
-            node_id: self.inner.config.node_id.clone(),
-            visibility: Visibility::Internal,
-        };
-        self.inner
-            .entries
-            .lock()
-            .unwrap()
-            .insert(label.to_string(), entry);
-
-        // Record in oplog (respects blip window if configured)
-        self.record_register_op(label);
-
-        instrument::actor_started(std::any::type_name::<A>());
-        instrument::receptionist_registration();
-        self.emit(ActorEvent::Registered {
-            label: label.to_string(),
-            actor_type: std::any::type_name::<A>().to_string(),
-            visibility: Visibility::Internal,
-        });
-
+        // The ReadyHandle owns the deregister guard until start() hands it to
+        // the supervisor task, so dropping the handle deregisters the actor.
         let ready = ReadyHandle::new(
             actor,
             state,
-            ctx,
+            life.ctx,
             mailbox_rx,
             dispatch_rx,
-            shutdown_rx,
-            system_rx,
-            exit_reason,
-            guard,
+            life.shutdown_rx,
+            life.system_rx,
+            life.exit_reason,
+            life.guard,
         );
 
-        (endpoint, ready)
+        (Endpoint::local(mailbox_tx), ready)
     }
 
     /// Start an actor with a restart policy and factory.
@@ -802,73 +734,18 @@ impl Receptionist {
         mut factory: F,
         config: RestartConfig,
     ) -> Endpoint<F::Actor> {
-        // Stable channels that survive across restarts
-        let (mailbox_tx, mut mailbox_rx) =
-            mpsc::unbounded_channel::<Box<dyn EnvelopeProxy<F::Actor>>>();
-        let (dispatch_tx, mut dispatch_rx) = mpsc::unbounded_channel::<DispatchRequest>();
-
-        // Create the user's endpoint (stable across restarts)
+        // The two queues outlive a restart, so endpoints keep working.
+        let (mailbox_tx, mut mailbox_rx) = mpsc::unbounded_channel();
+        let (dispatch_tx, mut dispatch_rx) = mpsc::unbounded_channel();
         let endpoint = Endpoint::local(mailbox_tx.clone());
 
-        // Initial registration
-        let (actor, state) = factory.create();
-        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-        let (system_tx, system_rx) = mpsc::unbounded_channel::<SystemSignal>();
+        let (mut actor, mut state) = factory.create();
+        let (entry, mut life) =
+            self.new_life::<F::Actor>(label, Visibility::Internal, &mailbox_tx, &dispatch_tx);
+        self.register_local(entry);
 
-        let exit_reason = Arc::new(Mutex::new(TerminationReason::Stopped));
-        let groups = Arc::new(Mutex::new(Vec::new()));
-
-        let guard = DeregisterGuard {
-            receptionist: self.clone(),
-            label: label.to_string(),
-            reason: exit_reason.clone(),
-            groups: groups.clone(),
-        };
-
-        let ctx = ActorContext {
-            label: label.to_string(),
-            node_id: self.inner.config.node_id.clone(),
-            mailbox_tx: mailbox_tx.clone(),
-            receptionist: self.clone(),
-            system_tx,
-            reply_token: std::sync::Mutex::new(None),
-        };
-
-        let entry = ActorEntry {
-            label: label.to_string(),
-            type_id: TypeId::of::<F::Actor>(),
-            actor_type_name: std::any::type_name::<F::Actor>().to_string(),
-            location: EntryLocation::Local {
-                endpoint_factory: Box::new(LocalEndpointFactory {
-                    mailbox_tx: mailbox_tx.clone(),
-                }),
-                dispatch_tx: dispatch_tx.clone(),
-                shutdown_tx: Some(shutdown_tx),
-            },
-            keys: Vec::new(),
-            node_id: self.inner.config.node_id.clone(),
-            visibility: Visibility::Internal,
-        };
-        self.inner
-            .entries
-            .lock()
-            .unwrap()
-            .insert(label.to_string(), entry);
-
-        self.record_register_op(label);
-
-        instrument::actor_started(std::any::type_name::<F::Actor>());
-        instrument::receptionist_registration();
-        self.emit(ActorEvent::Registered {
-            label: label.to_string(),
-            actor_type: std::any::type_name::<F::Actor>().to_string(),
-            visibility: Visibility::Internal,
-        });
-
-        // Spawn restart wrapper
         let receptionist = self.clone();
-        let label_owned = label.to_string();
-        let node_id = self.inner.config.node_id.clone();
+        let label = label.to_string();
         let runtime = self.inner.runtime.clone();
 
         self.inner.runtime.spawn(Box::pin(async move {
@@ -878,29 +755,15 @@ impl Receptionist {
             let mut restart_times: VecDeque<Duration> = VecDeque::new();
             let mut backoff_duration = config.backoff.initial;
 
-            // First run uses the actor/state/channels created above
-            let (mb, dp) = run_supervisor(
-                actor,
-                state,
-                ctx,
-                mailbox_rx,
-                dispatch_rx,
-                shutdown_rx,
-                system_rx,
-                exit_reason.clone(),
-                guard,
-            )
-            .await;
-            mailbox_rx = mb;
-            dispatch_rx = dp;
-
-            let reason = exit_reason.lock().unwrap().clone();
-            if !should_restart(&config.policy, &reason) {
-                return;
-            }
-
-            // Restart loop with limits and backoff
             loop {
+                let groups = life.guard.groups.clone();
+                let reason;
+                (mailbox_rx, dispatch_rx, reason) =
+                    life.run(actor, state, mailbox_rx, dispatch_rx).await;
+                if !should_restart(&config.policy, &reason) {
+                    break;
+                }
+
                 // Prune timestamps outside the rolling window
                 let now = runtime.now();
                 while restart_times
@@ -913,33 +776,22 @@ impl Receptionist {
                 // Check if we've exceeded the restart limit
                 if restart_times.len() >= config.max_restarts as usize {
                     instrument::actor_restart_limit_exceeded(std::any::type_name::<F::Actor>());
-                    // The previous incarnation's guard already removed the entry.
+                    // The previous life's guard already removed the entry.
                     // Re-register briefly so deregister_with_reason can fire watches.
-                    let entry = ActorEntry {
-                        label: label_owned.clone(),
-                        type_id: TypeId::of::<F::Actor>(),
-                        actor_type_name: std::any::type_name::<F::Actor>().to_string(),
-                        location: EntryLocation::Local {
-                            endpoint_factory: Box::new(LocalEndpointFactory {
-                                mailbox_tx: mailbox_tx.clone(),
-                            }),
-                            dispatch_tx: dispatch_tx.clone(),
-                            shutdown_tx: None,
-                        },
-                        keys: Vec::new(),
-                        node_id: node_id.clone(),
-                        visibility: Visibility::Internal,
-                    };
+                    let (entry, _) = receptionist.new_life::<F::Actor>(
+                        &label,
+                        Visibility::Internal,
+                        &mailbox_tx,
+                        &dispatch_tx,
+                    );
                     receptionist
                         .inner
                         .entries
                         .lock()
                         .unwrap()
-                        .insert(label_owned.clone(), entry);
-                    receptionist.deregister_with_reason(
-                        &label_owned,
-                        TerminationReason::RestartLimitExceeded,
-                    );
+                        .insert(label.clone(), entry);
+                    receptionist
+                        .deregister_with_reason(&label, TerminationReason::RestartLimitExceeded);
                     break;
                 }
 
@@ -952,83 +804,33 @@ impl Receptionist {
                         .min(config.backoff.max.as_secs_f64()),
                 );
 
-                let (actor, state) = factory.create();
-                let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-                let (system_tx, system_rx) = mpsc::unbounded_channel::<SystemSignal>();
-
-                let exit_reason = Arc::new(Mutex::new(TerminationReason::Stopped));
-
-                let guard = DeregisterGuard {
-                    receptionist: receptionist.clone(),
-                    label: label_owned.clone(),
-                    reason: exit_reason.clone(),
-                    groups: groups.clone(),
-                };
-
-                let ctx = ActorContext {
-                    label: label_owned.clone(),
-                    node_id: node_id.clone(),
-                    mailbox_tx: mailbox_tx.clone(),
-                    receptionist: receptionist.clone(),
-                    system_tx,
-                    reply_token: std::sync::Mutex::new(None),
-                };
-
-                // Re-register with the same label and stable channels
-                let mut entry = ActorEntry {
-                    label: label_owned.clone(),
-                    type_id: TypeId::of::<F::Actor>(),
-                    actor_type_name: std::any::type_name::<F::Actor>().to_string(),
-                    location: EntryLocation::Local {
-                        endpoint_factory: Box::new(LocalEndpointFactory {
-                            mailbox_tx: mailbox_tx.clone(),
-                        }),
-                        dispatch_tx: dispatch_tx.clone(),
-                        shutdown_tx: Some(shutdown_tx),
-                    },
-                    keys: Vec::new(),
-                    node_id: node_id.clone(),
-                    visibility: Visibility::Internal,
-                };
+                (actor, state) = factory.create();
+                let mut entry;
+                (entry, life) = receptionist.new_life::<F::Actor>(
+                    &label,
+                    Visibility::Internal,
+                    &mailbox_tx,
+                    &dispatch_tx,
+                );
                 {
                     let mut entries = receptionist.inner.entries.lock().unwrap();
                     for key in groups.lock().unwrap().drain(..) {
                         receptionist.add_to_group(&mut entry, &key.id);
                     }
-                    entries.insert(label_owned.clone(), entry);
+                    entries.insert(label.clone(), entry);
                 }
 
-                // The previous incarnation's guard announced a Remove, so peers
-                // have dropped this actor. Announce it again.
-                receptionist.record_register_op(&label_owned);
+                // The previous life's guard announced a Remove, so peers have
+                // dropped this actor. Announce it again.
+                receptionist.record_register_op(&label);
 
                 instrument::actor_restarted(std::any::type_name::<F::Actor>());
                 instrument::receptionist_registration();
                 receptionist.emit(ActorEvent::Registered {
-                    label: label_owned.clone(),
+                    label: label.clone(),
                     actor_type: std::any::type_name::<F::Actor>().to_string(),
                     visibility: Visibility::Internal,
                 });
-
-                let (mb, dp) = run_supervisor(
-                    actor,
-                    state,
-                    ctx,
-                    mailbox_rx,
-                    dispatch_rx,
-                    shutdown_rx,
-                    system_rx,
-                    exit_reason.clone(),
-                    guard,
-                )
-                .await;
-                mailbox_rx = mb;
-                dispatch_rx = dp;
-
-                let reason = exit_reason.lock().unwrap().clone();
-                if !should_restart(&config.policy, &reason) {
-                    break;
-                }
             }
         }));
 
