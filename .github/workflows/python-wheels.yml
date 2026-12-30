@@ -43,10 +43,14 @@ jobs:
           - { name: macos-x86_64, runner: macos-15-intel }
           - { name: windows-x86_64, runner: windows-latest }
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: astral-sh/setup-uv@v10.4.2
-      - uses: PyO3/maturin-action@v1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           working-directory: murmer-py
           args: --release --locked --out dist
@@ -65,7 +69,7 @@ jobs:
         run: uv run --isolated --no-project --python 3.10 --with "$(ls dist/*.whl)" --with pytest --with pytest-asyncio pytest -q
       - name: Test on Python 3.14
         run: uv run --isolated --no-project --python 3.14 --with "$(ls dist/*.whl)" --with pytest --with pytest-asyncio pytest -q
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheel-${{ matrix.name }}
           path: murmer-py/dist/*.whl
@@ -75,13 +79,17 @@ jobs:
     name: Source package
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - run: uv build --sdist
       - name: Install it and run the tests
         run: uv run --isolated --no-project --python 3.12 --with "$(ls dist/*.tar.gz)" --with pytest --with pytest-asyncio pytest -q
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sdist
           path: murmer-py/dist/*.tar.gz
@@ -101,7 +109,7 @@ jobs:
       # token to store.
       id-token: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: murmer-py/dist
           merge-multiple: true
