@@ -2,9 +2,14 @@
 
 Notes for v0.4.1 and earlier are on the [releases page](https://github.com/paxsonsa/murmer-rs/releases).
 
-## Unreleased
+## 0.6.1
 
 These are security fixes, so update every node. The first bug matters most, because using it only takes a network connection to a node.
+
+### Upgrading
+
+- You can upgrade from 0.6.0 one node at a time.
+- Two internal parts of the Rust API changed. `run_control_stream_reader` is private now, and `ClusterMembership.foca` has a different type.
 
 ### Security
 
