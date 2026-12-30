@@ -122,6 +122,42 @@ impl MyActor {
 
 This generates an `AsyncHandler<FetchData>` implementation instead of `Handler<FetchData>`.
 
+### Replying later
+
+The caller normally gets what the handler returns. If you don't have the answer yet, take the reply with `ctx.reply_sender()` and send it when you do:
+
+```rust,ignore
+#[derive(Default)]
+struct BuildsState {
+    waiting: HashMap<u64, Vec<ReplySender<String>>>,
+}
+
+#[handlers]
+impl Builds {
+    #[handler]
+    fn wait_for(&self, ctx: &ActorContext<Self>, state: &mut BuildsState, id: u64) -> String {
+        state.waiting.entry(id).or_default().push(ctx.reply_sender());
+        String::new() // murmer ignores this
+    }
+
+    #[handler]
+    fn finished(&self, _ctx: &ActorContext<Self>, state: &mut BuildsState, id: u64, result: String) {
+        for caller in state.waiting.remove(&id).unwrap_or_default() {
+            caller.send(result.clone());
+        }
+    }
+}
+```
+
+The actor takes its next message as soon as the handler returns, so callers can wait without holding it up. You can also move the `ReplySender` into `ctx.spawn` and reply from there. If you drop it without sending, the call fails with `SendError::ResponseDropped`.
+
+There are two more ways to reply. murmer ignores what the handler returns here too.
+
+- `ctx.reply(value)` replies right away, and the handler keeps running.
+- `ctx.forward(&endpoint, message)` lets another actor on the same node reply.
+
+All of them work for callers on other nodes and for calls by name.
+
 ## Endpoints
 
 Endpoints are opaque handles to actors used to send messages and receive responses. The `Endpoint<A>` type abstracts where the actor lives — whether local or remote — and handles serialization in the background.

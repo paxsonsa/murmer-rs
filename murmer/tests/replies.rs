@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use murmer::actor::ActorContext;
 use murmer::prelude::*;
-use murmer::{ReplySender, Runtime, SimCluster};
+use murmer::{RemoteInvocation, ReplySender, Runtime, SimCluster, SimWorld, run_node_receiver};
+use tokio::sync::mpsc;
 
 const LABEL: &str = "desk";
 /// How long a node takes to learn about an actor on another node.
@@ -77,6 +78,13 @@ impl Desk {
     }
 
     #[handler]
+    async fn work(&mut self, ctx: &ActorContext<Self>, _state: &mut DeskState) -> u32 {
+        let runtime = Arc::clone(ctx.receptionist().runtime());
+        runtime.sleep(A_SECOND).await;
+        1
+    }
+
+    #[handler]
     fn forget(&self, ctx: &ActorContext<Self>, _state: &mut DeskState) -> String {
         drop(ctx.reply_sender::<String>());
         "the return value".to_string()
@@ -107,6 +115,7 @@ trait ByName {
     fn ring() -> u32;
     fn ask_clerk() -> String;
     fn refuse() -> Result<u32, String>;
+    fn work() -> u32;
     fn forget() -> String;
 }
 
@@ -272,6 +281,27 @@ fn a_call_that_waits_for_its_reply_does_not_hold_up_the_next() {
 }
 
 #[test]
+fn a_late_reply_does_not_wait_for_the_next_handler() {
+    every_way(|cluster, from, desk| {
+        let runtime = runtime(cluster);
+        let later = call(&runtime, ask!(desk, later));
+        cluster.advance(A_SECOND * 3 / 4);
+        let work = call(&runtime, ask!(desk, work));
+        cluster.advance(A_SECOND / 2);
+
+        assert!(
+            work().is_none(),
+            "{from}: the next handler has already returned"
+        );
+        let later = later();
+        assert!(
+            matches!(&later, Some(Ok(a)) if a == "later"),
+            "{from}: {later:?}"
+        );
+    });
+}
+
+#[test]
 fn a_reply_can_come_after_the_actor_stopped() {
     every_way(|cluster, from, desk| {
         let runtime = runtime(cluster);
@@ -291,4 +321,74 @@ fn a_reply_can_come_after_the_actor_stopped() {
             "{from}: {answer:?}"
         );
     });
+}
+
+/// The actor gets one call at a time from each node, until the handler returns.
+#[test]
+fn a_node_with_many_calls_does_not_crowd_out_the_others() {
+    let mut cluster = SimCluster::builder(1)
+        .node("host")
+        .node("busy")
+        .node("caller")
+        .build();
+    cluster.mesh();
+    cluster.pump();
+    let _ = cluster
+        .system("host")
+        .start_actor(LABEL, Desk, DeskState::default());
+    cluster.advance(ONE_SYNC);
+    let runtime = runtime(&cluster);
+
+    let busy = cluster.system("busy").lookup::<Desk>(LABEL).unwrap();
+    let many: Vec<_> = (0..20)
+        .map(|_| {
+            let desk = busy.clone();
+            call(&runtime, async move { desk.work().await })
+        })
+        .collect();
+    cluster.advance(A_SECOND / 2);
+    let desk = cluster.system("caller").lookup::<Desk>(LABEL).unwrap();
+    let answer = call(&runtime, async move { desk.work().await });
+
+    cluster.advance(A_SECOND * 3);
+    assert!(matches!(answer(), Some(Ok(1))));
+    let done = many.iter().filter(|answer| answer().is_some()).count();
+    assert!((1..5).contains(&done), "{done}");
+}
+
+/// `run_node_receiver` stands in for a node in tests that have no cluster.
+#[test]
+fn a_node_receiver_waits_for_late_replies() {
+    let mut world = SimWorld::new(1);
+    let host = world.system().receptionist().clone();
+    let desk = host.start(LABEL, Desk, DeskState::default());
+    let runtime = Arc::clone(host.runtime());
+    let (calls, calls_rx) = mpsc::unbounded_channel();
+    let (responses_tx, mut responses) = mpsc::unbounded_channel();
+    runtime.spawn(Box::pin(run_node_receiver(
+        Arc::new(host),
+        calls_rx,
+        responses_tx,
+    )));
+
+    for (call_id, handler) in [(1, "@wait_for_bell"), (2, "@early")] {
+        let no_arguments = vec![0x90];
+        calls
+            .send(RemoteInvocation {
+                call_id,
+                actor_label: LABEL.to_string(),
+                message_type: handler.to_string(),
+                payload: no_arguments,
+            })
+            .unwrap();
+    }
+    drop(calls);
+    world.pump();
+    assert_eq!(responses.try_recv().unwrap().call_id, 2);
+    assert!(responses.try_recv().is_err());
+
+    let rung = call(&runtime, async move { desk.ring().await });
+    world.pump();
+    assert!(matches!(rung(), Some(Ok(1))));
+    assert_eq!(responses.try_recv().unwrap().call_id, 1);
 }
