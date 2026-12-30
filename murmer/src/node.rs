@@ -11,12 +11,100 @@
 //! over the [`Net`](crate::cluster::net::Net) seam. This function is primarily
 //! used for testing and simulated multi-node scenarios.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::receptionist::{Receptionist, RemoteCaller};
 use crate::wire::{DispatchRequest, RemoteInvocation, RemoteResponse};
+
+/// The calls from one stream that still need a response.
+///
+/// It gives an actor one call at a time. Otherwise a node that makes a lot of calls
+/// would fill the actor's queue, and calls from other nodes would have to wait for
+/// all of them. A handler can also return and reply later. Then the next call can
+/// go ahead, because the reply might depend on it.
+#[derive(Default)]
+pub(crate) struct OpenCalls {
+    /// The handler for this one hasn't returned yet.
+    current: Option<(Response, oneshot::Receiver<()>)>,
+    /// The handlers for these have returned, but they will reply later.
+    later: FuturesUnordered<Response>,
+}
+
+impl OpenCalls {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.current.is_none() && self.later.is_empty()
+    }
+
+    /// Whether the actor can have the next call.
+    pub(crate) fn is_ready(&self) -> bool {
+        self.current.is_none()
+    }
+
+    /// Give a call to the actor. If the actor is gone, the call gets a response
+    /// that says so.
+    pub(crate) fn start(
+        &mut self,
+        dispatch_tx: &mpsc::UnboundedSender<DispatchRequest>,
+        invocation: RemoteInvocation,
+    ) {
+        let call_id = invocation.call_id;
+        let (respond_to, response) = oneshot::channel();
+        let (running, returned) = oneshot::channel();
+        // If this fails, it drops `respond_to`.
+        let _ = dispatch_tx.send(DispatchRequest {
+            invocation,
+            respond_to,
+            running: Some(running),
+        });
+        self.current = Some((Response { call_id, response }, returned));
+    }
+
+    /// The next response. `None` if there isn't one yet, but the actor can have
+    /// another call. Waits forever if there are no calls.
+    pub(crate) async fn next(&mut self) -> Option<RemoteResponse> {
+        let Some((response, returned)) = &mut self.current else {
+            return match self.later.next().await {
+                None => std::future::pending().await,
+                response => response,
+            };
+        };
+        tokio::select! {
+            biased;
+            response = response => {
+                self.current = None;
+                Some(response)
+            }
+            _ = returned => {
+                self.later.extend(self.current.take().map(|(response, _)| response));
+                None
+            }
+            Some(response) = self.later.next() => Some(response),
+        }
+    }
+}
+
+/// Resolves to an error if the actor drops the call.
+struct Response {
+    call_id: u64,
+    response: oneshot::Receiver<RemoteResponse>,
+}
+
+impl Future for Response {
+    type Output = RemoteResponse;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<RemoteResponse> {
+        let call_id = self.call_id;
+        Pin::new(&mut self.response)
+            .poll(cx)
+            .map(|response| response.unwrap_or(RemoteResponse::dropped(call_id)))
+    }
+}
 
 /// Simulates the receiving side of a node. Routes incoming RemoteInvocations
 /// to the correct actor via the receptionist's dispatch channel.
@@ -25,23 +113,27 @@ pub async fn run_node_receiver(
     mut wire_rx: mpsc::UnboundedReceiver<RemoteInvocation>,
     response_tx: mpsc::UnboundedSender<RemoteResponse>,
 ) {
-    while let Some(invocation) = wire_rx.recv().await {
-        let dispatch_tx =
-            receptionist.dispatch_sender_for(&invocation.actor_label, RemoteCaller::Member);
+    let mut calls = OpenCalls::default();
+    let mut open = true;
 
-        match dispatch_tx {
-            Some(tx) => {
-                let (resp_tx, resp_rx) = oneshot::channel();
-                let call_id = invocation.call_id;
-                let request = DispatchRequest {
-                    invocation,
-                    respond_to: resp_tx,
-                };
-                // If this fails, so does `resp_rx`.
-                let _ = tx.send(request);
-                let response = resp_rx.await;
-                let _ = response_tx.send(response.unwrap_or(RemoteResponse::dropped(call_id)));
+    while open || !calls.is_empty() {
+        let invocation = tokio::select! {
+            biased;
+            response = calls.next() => {
+                if let Some(response) = response {
+                    let _ = response_tx.send(response);
+                }
+                continue;
             }
+            invocation = wire_rx.recv(), if open && calls.is_ready() => invocation,
+        };
+        let Some(invocation) = invocation else {
+            open = false;
+            continue;
+        };
+
+        match receptionist.dispatch_sender_for(&invocation.actor_label, RemoteCaller::Member) {
+            Some(tx) => calls.start(&tx, invocation),
             None => {
                 let response = RemoteResponse {
                     call_id: invocation.call_id,

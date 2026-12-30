@@ -45,7 +45,7 @@ use crate::endpoint::Endpoint;
 use crate::lifecycle::{ActorTerminated, SystemSignal};
 use crate::receptionist::Receptionist;
 use crate::runtime::SpawnHandle;
-use crate::wire::EnvelopeProxy;
+use crate::wire::{EncodeReply, EnvelopeProxy, ReplySender, ReplyToken};
 
 // =============================================================================
 // CORE TRAITS
@@ -240,7 +240,7 @@ pub struct ActorContext<A: Actor> {
     pub(crate) system_tx: mpsc::UnboundedSender<SystemSignal>,
     /// Per-message reply token. Set by the envelope before each handler call,
     /// cleared after. Interior mutability because ctx is passed by `&`.
-    pub(crate) reply_token: Mutex<Option<Box<dyn Any + Send>>>,
+    pub(crate) reply_token: Mutex<Option<ReplyToken>>,
 }
 
 impl<A: Actor + 'static> ActorContext<A> {
@@ -504,15 +504,48 @@ impl<A: Actor + 'static> ActorContext<A> {
     ///
     /// Panics if `R` doesn't match the current message's result type.
     pub fn reply<R: Send + 'static>(&self, value: R) -> bool {
-        let mut token = self.reply_token.lock().unwrap();
-        if let Some(any) = token.take() {
-            let sender = any
-                .downcast::<crate::wire::ReplySender<R>>()
-                .expect("ctx.reply() called with wrong type — R must match M::Result");
-            sender.send(value)
-        } else {
-            tracing::debug!("ctx.reply() called but reply already consumed");
-            false
+        match self.take_reply("ctx.reply()") {
+            Some(sender) => sender.send(value),
+            None => {
+                tracing::debug!("ctx.reply() called but reply already consumed");
+                false
+            }
+        }
+    }
+
+    /// The reply channel of the current message, if nothing has claimed it yet.
+    /// `who` is for the panic.
+    fn take_reply<R: Send + 'static>(&self, who: &str) -> Option<ReplySender<R>> {
+        fn typed<T: 'static>(token: Box<dyn Any + Send>, who: &str) -> T {
+            *token
+                .downcast()
+                .unwrap_or_else(|_| panic!("{who} called with wrong type — R must match M::Result"))
+        }
+
+        // Let go of the lock before anything can panic.
+        let token = self.reply_token.lock().unwrap().take()?;
+        Some(match token {
+            ReplyToken::Typed(sender) => typed(sender, who),
+            ReplyToken::Encoded { call, encode } => {
+                let encode = encode.unwrap_or_else(|| {
+                    panic!("{who} needs a RemoteDispatch that #[handlers] generated")
+                });
+                ReplySender::encoded(call, typed::<EncodeReply<R>>(encode, who))
+            }
+        })
+    }
+
+    /// What `#[handlers]` calls before it runs a handler for a call that came in as
+    /// bytes, so that the handler can reply through the context.
+    #[doc(hidden)]
+    pub fn encode_replies_with<R: Send + 'static>(
+        &self,
+        encode: fn(&R, &str) -> Result<Vec<u8>, DispatchError>,
+    ) {
+        if let Some(ReplyToken::Encoded { encode: slot, .. }) =
+            &mut *self.reply_token.lock().unwrap()
+        {
+            *slot = Some(Box::new(encode as EncodeReply<R>));
         }
     }
 
@@ -539,14 +572,9 @@ impl<A: Actor + 'static> ActorContext<A> {
     ///
     /// Panics if `R` doesn't match the current message's result type,
     /// or if the reply was already consumed.
-    pub fn reply_sender<R: Send + 'static>(&self) -> crate::wire::ReplySender<R> {
-        let mut token = self.reply_token.lock().unwrap();
-        if let Some(any) = token.take() {
-            *any.downcast::<crate::wire::ReplySender<R>>()
-                .expect("ctx.reply_sender() called with wrong type — R must match M::Result")
-        } else {
-            panic!("ctx.reply_sender() called but reply already consumed");
-        }
+    pub fn reply_sender<R: Send + 'static>(&self) -> ReplySender<R> {
+        self.take_reply("ctx.reply_sender()")
+            .expect("ctx.reply_sender() called but reply already consumed")
     }
 
     /// Forward the current message's reply responsibility to another local actor.
@@ -573,15 +601,12 @@ impl<A: Actor + 'static> ActorContext<A> {
         M: Message + Send + 'static,
         M::Result: Send + 'static,
     {
-        let mut token = self.reply_token.lock().unwrap();
-        if let Some(any) = token.take() {
-            let sender = *any
-                .downcast::<crate::wire::ReplySender<M::Result>>()
-                .expect("ctx.forward() called with wrong result type");
-            endpoint.send_with_reply_sender(message, sender)
-        } else {
-            tracing::debug!("ctx.forward() called but reply already consumed");
-            false
+        match self.take_reply("ctx.forward()") {
+            Some(sender) => endpoint.send_with_reply_sender(message, sender),
+            None => {
+                tracing::debug!("ctx.forward() called but reply already consumed");
+                false
+            }
         }
     }
 }

@@ -193,10 +193,7 @@ impl UntypedEndpoint {
         match &self.route {
             Route::Local { dispatch_tx } => {
                 instrument::send_local(&self.actor_type);
-                let request = DispatchRequest {
-                    invocation,
-                    respond_to,
-                };
+                let request = DispatchRequest::new(invocation, respond_to);
                 dispatch_tx
                     .send(request)
                     .map_err(|_| SendError::MailboxClosed)?;
