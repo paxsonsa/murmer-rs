@@ -15,11 +15,19 @@ pub(crate) fn actor_started(actor_type: &str) {
     {
         metrics::counter!("murmer_actors_started_total", "actor_type" => actor_type.to_string())
             .increment(1);
-        metrics::gauge!("murmer_actors_active", "actor_type" => actor_type.to_string())
-            .increment(1.0);
     }
     #[cfg(not(feature = "monitor"))]
     let _ = actor_type;
+}
+
+/// An actor was added to the registry, or taken out of it. A restart does both.
+#[inline(always)]
+pub(crate) fn actors_active_add(actor_type: &str, change: f64) {
+    #[cfg(feature = "monitor")]
+    metrics::gauge!("murmer_actors_active", "actor_type" => actor_type.to_string())
+        .increment(change);
+    #[cfg(not(feature = "monitor"))]
+    let _ = (actor_type, change);
 }
 
 #[inline(always)]
@@ -32,8 +40,6 @@ pub(crate) fn actor_stopped(actor_type: &str, reason: &str) {
             "reason" => reason.to_string(),
         )
         .increment(1);
-        metrics::gauge!("murmer_actors_active", "actor_type" => actor_type.to_string())
-            .decrement(1.0);
     }
     #[cfg(not(feature = "monitor"))]
     {

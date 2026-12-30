@@ -14,6 +14,8 @@ use murmer::{ActorFactory, BackoffConfig, RestartConfig, RestartPolicy, SimWorld
 use serde::{Deserialize, Serialize};
 
 const LABEL: &str = "job";
+/// A job that watches this label crashes when it hears that nobody has it.
+const POISON: &str = "poison";
 const FIRST_DELAY: Duration = Duration::from_millis(100);
 const LONG_ENOUGH: Duration = Duration::from_secs(300);
 
@@ -33,6 +35,7 @@ impl Actor for Job {
     type State = JobState;
 
     fn on_actor_terminated(&mut self, state: &mut JobState, event: &ActorTerminated) {
+        assert_ne!(event.label, POISON, "crash requested by the test");
         state
             .terminated
             .push(format!("{}: {:?}", event.label, event.reason));
@@ -56,6 +59,10 @@ struct CrashAfter {
 #[derive(Debug, Clone, Serialize, Deserialize, Message)]
 #[message(result = (), remote = "restart::WatchJob")]
 struct WatchJob;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Message)]
+#[message(result = (), remote = "restart::WatchPoison")]
+struct WatchPoison;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Message)]
 #[message(result = Vec<String>, remote = "restart::Terminated")]
@@ -88,6 +95,11 @@ impl Job {
     #[handler]
     fn watch_job(&self, ctx: &ActorContext<Self>, _state: &mut JobState, _msg: WatchJob) {
         ctx.watch(LABEL);
+    }
+
+    #[handler]
+    fn watch_poison(&self, ctx: &ActorContext<Self>, _state: &mut JobState, _msg: WatchPoison) {
+        ctx.watch(POISON);
     }
 
     #[handler]
@@ -394,6 +406,98 @@ fn a_watcher_can_tell_a_crash_from_giving_up() {
         })
         .collect();
     assert_eq!(of_job, ["started", "left"].repeat(6));
+}
+
+// ---------------------------------------------------------------------------
+// Crashing outside a handler
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_panic_in_on_actor_terminated_is_a_crash() {
+    for policy in [RestartPolicy::Transient, RestartPolicy::Permanent] {
+        let mut world = SimWorld::new(1);
+        let (job, _) = start(&world, "a", policy);
+        let watcher = world.system().start("watcher", Job, named("watcher"));
+        world.send(&watcher, WatchJob).unwrap();
+
+        world.send(&job, WatchPoison).unwrap();
+        world.advance(Duration::from_secs(1));
+        let heard = world.send(&watcher, Terminated).unwrap();
+        assert_eq!(heard.len(), 1);
+        assert!(heard[0].starts_with("job: Panicked("), "{heard:?}");
+        assert_eq!(who(&mut world).as_deref(), Some("a 2"));
+    }
+}
+
+/// Can't make its second and third actor.
+struct Unreliable(Jobs);
+
+impl ActorFactory for Unreliable {
+    type Actor = Job;
+
+    fn create(&mut self) -> (Job, JobState) {
+        let job = self.0.create();
+        assert!(
+            !["b 2", "b 3"].contains(&job.1.name.as_str()),
+            "crash requested by the test"
+        );
+        job
+    }
+}
+
+/// Only ever makes one actor.
+struct OnlyOne(Option<JobState>);
+
+impl ActorFactory for OnlyOne {
+    type Actor = Job;
+
+    fn create(&mut self) -> (Job, JobState) {
+        (Job, self.0.take().expect("crash requested by the test"))
+    }
+}
+
+#[test]
+fn a_panic_in_the_factory_is_a_crash() {
+    let mut world = SimWorld::new(1);
+    let created = Arc::new(AtomicU32::new(0));
+    let factory = Unreliable(Jobs {
+        name: "b",
+        created: created.clone(),
+    });
+    let job = world
+        .system()
+        .start_with_config(LABEL, factory, config(RestartPolicy::Transient));
+
+    let gone = time_to_restart(&mut world, &job);
+    assert_eq!(who(&mut world).as_deref(), Some("b 4"));
+    // 100 ms, 200 ms and 400 ms.
+    assert!(
+        gone >= FIRST_DELAY * 7 && gone < FIRST_DELAY * 8,
+        "{gone:?}"
+    );
+}
+
+#[test]
+fn murmer_gives_up_on_a_factory_that_keeps_panicking() {
+    let mut world = SimWorld::new(1);
+    let factory = OnlyOne(Some(named("only")));
+    let job = world
+        .system()
+        .start_with_config(LABEL, factory, config(RestartPolicy::Permanent));
+
+    let _ = world.send(&job, Crash);
+    // It waits for the actor to come back, and fails when murmer gives up.
+    let answer = world.send(&job, Name);
+    assert!(
+        matches!(answer, Err(SendError::ResponseDropped)),
+        "{answer:?}"
+    );
+    // 100 ms, 200 ms and so on, five times.
+    assert!(world.now() >= FIRST_DELAY * 31, "{:?}", world.now());
+
+    // The label is free again.
+    start(&world, "a", RestartPolicy::Transient);
+    assert_eq!(who(&mut world).as_deref(), Some("a 1"));
 }
 
 // ---------------------------------------------------------------------------

@@ -21,6 +21,7 @@
 
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -44,7 +45,7 @@ use crate::listing::{
 use crate::oplog::{Op, OpLog, OpType, VersionVector};
 use crate::ready::ReadyHandle;
 use crate::runtime::{Runtime, SpawnHandle, TokioRuntime};
-use crate::supervisor::{run_supervisor, should_restart};
+use crate::supervisor::{extract_panic_message, run_supervisor, should_restart};
 use crate::untyped::{Route, UntypedEndpoint};
 use crate::wire::{DispatchRequest, EnvelopeProxy, RemoteInvocation, ResponseRegistry};
 
@@ -343,6 +344,46 @@ pub(crate) struct Life<A: Actor + 'static> {
     system_rx: mpsc::UnboundedReceiver<SystemSignal>,
     exit_reason: Arc<Mutex<TerminationReason>>,
     guard: DeregisterGuard,
+}
+
+/// Decides how soon an actor may restart, and when it has restarted too often.
+struct Restarts<'a> {
+    config: &'a RestartConfig,
+    /// When it restarted, for as long as that counts towards the limit.
+    recent: VecDeque<Duration>,
+    delay: Duration,
+}
+
+impl<'a> Restarts<'a> {
+    fn new(config: &'a RestartConfig) -> Self {
+        Self {
+            config,
+            recent: VecDeque::new(),
+            delay: config.backoff.initial,
+        }
+    }
+
+    fn reset_delay(&mut self) {
+        self.delay = self.config.backoff.initial;
+    }
+
+    /// Use up one restart and return the delay before it. `None` if there have been
+    /// too many.
+    fn next(&mut self, now: Duration) -> Option<Duration> {
+        let window = self.config.window;
+        self.recent.retain(|at| now.saturating_sub(*at) <= window);
+        if self.recent.len() >= self.config.max_restarts as usize {
+            return None;
+        }
+        self.recent.push_back(now);
+
+        let backoff = &self.config.backoff;
+        let next = (self.delay.as_secs_f64() * backoff.multiplier).min(backoff.max.as_secs_f64());
+        Some(std::mem::replace(
+            &mut self.delay,
+            Duration::from_secs_f64(next),
+        ))
+    }
 }
 
 impl<A: Actor + RemoteDispatch + 'static> Life<A> {
@@ -741,7 +782,16 @@ impl Receptionist {
             actor_type: entry.actor_type_name.clone(),
             visibility: entry.visibility,
         });
-        entries.insert(entry.label.clone(), entry);
+        self.insert_locked(entries, entry);
+    }
+
+    /// Everything that adds an entry goes through here, so that the number of
+    /// active actors stays right.
+    fn insert_locked(&self, entries: &mut BTreeMap<String, ActorEntry>, entry: ActorEntry) {
+        instrument::actors_active_add(&entry.actor_type_name, 1.0);
+        if let Some(old) = entries.insert(entry.label.clone(), entry) {
+            instrument::actors_active_add(&old.actor_type_name, -1.0);
+        }
     }
 
     /// Prepare a local actor for deferred start.
@@ -898,62 +948,56 @@ impl Receptionist {
         let runtime = self.inner.runtime.clone();
 
         self.inner.runtime.spawn(Box::pin(async move {
-            // Virtual time from the runtime seam (Duration since start), not
-            // wall-clock Instant — so restart-rate limiting is deterministic
-            // under simulation.
-            let mut restart_times: VecDeque<Duration> = VecDeque::new();
-            let mut backoff_duration = config.backoff.initial;
+            let mut restarts = Restarts::new(&config);
 
-            loop {
+            'lives: loop {
+                // Virtual time from the runtime seam (Duration since start), not
+                // wall-clock Instant — so restart-rate limiting is deterministic
+                // under simulation.
                 let started = runtime.now();
                 let guard;
                 (queues, guard) = life.run(actor, state, queues).await;
-                let reason = guard.reason.lock().unwrap().clone();
+                let mut reason = guard.reason.lock().unwrap().clone();
                 if !should_restart(&config.policy, &reason) || !ticket.is_valid() {
                     break;
                 }
-
-                let now = runtime.now();
                 // It ran for a whole window, so this is a new problem.
-                if now.saturating_sub(started) > config.window {
-                    backoff_duration = config.backoff.initial;
+                if runtime.now().saturating_sub(started) > config.window {
+                    restarts.reset_delay();
                 }
 
-                // Prune timestamps outside the rolling window
-                while restart_times
-                    .front()
-                    .is_some_and(|t| now.saturating_sub(*t) > config.window)
-                {
-                    restart_times.pop_front();
-                }
+                let mut guard = Some(guard);
+                let mut groups = Vec::new();
+                (actor, state) = loop {
+                    let Some(delay) = restarts.next(runtime.now()) else {
+                        instrument::actor_restart_limit_exceeded(std::any::type_name::<F::Actor>());
+                        tracing::error!(
+                            "Actor {label} ended again after {} restarts within {:?}, giving up: {reason:?}",
+                            config.max_restarts,
+                            config.window,
+                        );
+                        if let Some(guard) = guard {
+                            *guard.reason.lock().unwrap() = TerminationReason::RestartLimitExceeded;
+                        }
+                        break 'lives;
+                    };
+                    if let Some(guard) = guard.take() {
+                        groups = guard.deregister();
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = ticket.revoked() => break 'lives,
+                        _ = runtime.sleep(delay) => {}
+                    }
+                    match catch_unwind(AssertUnwindSafe(|| factory.create())) {
+                        Ok(created) => break created,
+                        // As if the new actor had crashed right away.
+                        Err(panic_info) => {
+                            reason = TerminationReason::Panicked(extract_panic_message(&panic_info));
+                        }
+                    }
+                };
 
-                // Check if we've exceeded the restart limit
-                if restart_times.len() >= config.max_restarts as usize {
-                    instrument::actor_restart_limit_exceeded(std::any::type_name::<F::Actor>());
-                    tracing::error!(
-                        "Actor {label} ended again after {} restarts within {:?}, giving up: {reason:?}",
-                        restart_times.len(),
-                        config.window,
-                    );
-                    *guard.reason.lock().unwrap() = TerminationReason::RestartLimitExceeded;
-                    break;
-                }
-
-                restart_times.push_back(now);
-                let groups = guard.deregister();
-
-                // Apply backoff delay
-                tokio::select! {
-                    biased;
-                    _ = ticket.revoked() => break,
-                    _ = runtime.sleep(backoff_duration) => {}
-                }
-                backoff_duration = Duration::from_secs_f64(
-                    (backoff_duration.as_secs_f64() * config.backoff.multiplier)
-                        .min(config.backoff.max.as_secs_f64()),
-                );
-
-                (actor, state) = factory.create();
                 let mut entry;
                 (entry, life) = receptionist.new_life::<F::Actor>(
                     &label,
@@ -1067,11 +1111,7 @@ impl Receptionist {
         };
         instrument::actor_started(&entry.actor_type_name);
         instrument::receptionist_registration();
-        self.inner
-            .entries
-            .lock()
-            .unwrap()
-            .insert(entry.label.clone(), entry);
+        self.insert_locked(&mut self.inner.entries.lock().unwrap(), entry);
         self.emit(registered);
     }
 
@@ -1135,6 +1175,7 @@ impl Receptionist {
                 TerminationReason::RestartLimitExceeded => "restart_limit_exceeded",
             };
             instrument::actor_stopped(&entry.actor_type_name, reason_str);
+            instrument::actors_active_add(&entry.actor_type_name, -1.0);
             instrument::receptionist_deregistration();
 
             // Record remove op in oplog (immediate, no blip window for removes).
