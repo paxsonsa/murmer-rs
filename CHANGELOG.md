@@ -9,7 +9,7 @@ Python can restart an actor when its process dies. This also fixes calls that wa
 ### Upgrading
 
 - Change `murmer = "0.6"` to `murmer = "0.7"` in your `Cargo.toml`.
-- You can upgrade from 0.6.1 one node at a time.
+- You can upgrade from 0.6.1 one node at a time. If one of your nodes has more than 1,023 actors, update all the other nodes. A node on 0.6.1 can still lose the cluster, even if it never calls those actors. ([#110](https://github.com/paxsonsa/murmer-rs/pull/110))
 - Python: `start_process` has its own `restart` argument now. If your actor's constructor takes a keyword argument called `restart`, it doesn't get it anymore. Rename it, or pass it by position. ([#99](https://github.com/paxsonsa/murmer-rs/pull/99))
 - If your code builds a `DispatchRequest`, use `DispatchRequest::new(invocation, respond_to)`. Its `respond_to` field is private now. ([#105](https://github.com/paxsonsa/murmer-rs/pull/105))
 - `ClusterMembership`, `FocaRuntime` and `TimerEvent` in `murmer::cluster::membership` are private now. You couldn't get them from a running system, so I doubt anyone used them. `ClusterEvent` is still public. ([#108](https://github.com/paxsonsa/murmer-rs/pull/108))
