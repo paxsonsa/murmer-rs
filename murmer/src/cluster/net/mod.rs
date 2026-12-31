@@ -159,7 +159,8 @@ pub trait Connection: Send + Sync {
     async fn accept_bi(&self) -> Option<(Box<dyn SendHalf>, Box<dyn RecvHalf>)>;
 
     /// Close with a semantic code: 0 = duplicate/departed/stale, 1 = cookie
-    /// mismatch, 2 = protocol mismatch, 4 = identity mismatch.
+    /// mismatch, 2 = protocol mismatch, 3 = not on the allowlist, 4 = identity
+    /// mismatch.
     fn close(&self, code: u32, reason: &[u8]);
 }
 

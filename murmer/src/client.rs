@@ -55,11 +55,11 @@
 //! near-zero server overhead. Version vectors ensure pull responses are deltas after
 //! the first sync.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use iroh::{EndpointAddr, SecretKey};
@@ -74,7 +74,7 @@ use crate::cluster::net::{Net, RecvHalf, run_control_stream_reader};
 use crate::cluster::sync::{TypeRegistry, apply_remote_ops};
 use crate::cluster::transport::{Transport, peer_addr};
 use crate::endpoint::Endpoint;
-use crate::receptionist::{ActorEvent, Receptionist, ReceptionistConfig, RemoteCaller};
+use crate::receptionist::{Receptionist, ReceptionistConfig, RemoteCaller};
 use crate::untyped::UntypedEndpoint;
 
 // =============================================================================
@@ -102,7 +102,20 @@ pub struct ClientOptions {
     /// - `Some(d)` — re-pull every `d` to pick up new actor registrations (ideal for
     ///   long-lived gateways and dashboards)
     pub sync_interval: Option<Duration>,
+
+    /// The client's key, for a node with an allowlist. Load one with
+    /// [`identity_key::load_or_generate`](crate::cluster::identity_key::load_or_generate).
+    ///
+    /// Defaults to a new key every time. Two clients can't use the same key at
+    /// once: the node closes the first connection when the second one connects.
+    pub secret_key: Option<SecretKey>,
 }
+
+/// How long [`MurmerClient::connect`] waits for the list of actors.
+const FIRST_PULL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often [`MurmerClient::lookup_wait`] asks the node.
+const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 // =============================================================================
 // MurmerClient
@@ -110,22 +123,32 @@ pub struct ClientOptions {
 
 /// A lightweight Edge client that connects to a murmer cluster and accesses public actors.
 ///
+/// Dropping the client disconnects it, so keep it for as long as you use the
+/// endpoints you got from it.
+///
 /// See the [module documentation](self) for usage examples and design rationale.
 pub struct MurmerClient {
     receptionist: Receptionist,
-    net: Arc<dyn Net>,
-    #[allow(dead_code)]
-    type_registry: Arc<TypeRegistry>,
-    server_node_id: String,
+    /// Asks the event loop for a pull. It answers once the node has.
+    pulls: mpsc::UnboundedSender<oneshot::Sender<()>>,
+    /// Cancelled when the client is disconnected or loses its connection.
     shutdown: CancellationToken,
+    /// Cancelled when the event loop has closed the connection.
+    done: CancellationToken,
+}
+
+impl Drop for MurmerClient {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+    }
 }
 
 impl MurmerClient {
     /// Connect to a cluster node as an Edge client.
     ///
-    /// Immediately sends a `RegistrySyncRequest` to pull the current set of
-    /// public actors. Use [`lookup`](Self::lookup) after connecting, or
-    /// [`lookup_wait`](Self::lookup_wait) if the actor may not be registered yet.
+    /// Returns once it has the list of public actors, so [`lookup`](Self::lookup)
+    /// works right away. Use [`lookup_wait`](Self::lookup_wait) if the actor may
+    /// not be registered yet.
     pub async fn connect(
         addr: EndpointAddr,
         cookie: impl Into<String>,
@@ -147,10 +170,9 @@ impl MurmerClient {
                 .unwrap_or_else(TypeRegistry::from_auto),
         );
 
-        // Edge clients use an ephemeral identity: a fresh key each run. They only
-        // dial out, so their own allowlist is open — the *server* enforces the
-        // allowlist against this client's key.
-        let secret_key = SecretKey::generate();
+        // Edge clients only dial out, so their own allowlist is open. The *server*
+        // enforces the allowlist against this client's key.
+        let secret_key = options.secret_key.unwrap_or_else(SecretKey::generate);
         let identity = NodeIdentity::new(
             format!("edge-{}", rand::random::<u32>()),
             secret_key.public(),
@@ -169,57 +191,60 @@ impl MurmerClient {
             shutdown.clone(),
         )
         .await?;
-        // Erase the concrete transport behind the `Net` seam; the edge client
-        // only needs the trait surface from here on.
-        let net: Arc<dyn Net> = transport;
+        let ic = match transport.connect(peer_addr(&addr)).await {
+            Ok(ic) => ic,
+            Err(e) => {
+                transport.close().await;
+                return Err(e);
+            }
+        };
 
-        let ic = net.connect(peer_addr(&addr)).await?;
-        let server_node_id = ic.remote_identity.node_id_string();
-
-        let local_addr = net.local_addr();
+        let local_addr = transport.local_addr();
         let receptionist = Receptionist::with_config(ReceptionistConfig {
             node_id: local_addr.to_string(),
             origin_addr: local_addr.to_string(),
             ..Default::default()
         });
-
-        // No-op broadcast — nobody subscribes to cluster events from this edge client,
-        // but apply_remote_ops requires the sender to emit ActorRegistered events.
-        let (event_tx, _) = broadcast::channel::<ClusterEvent>(16);
-
+        let (pulls, pull_rx) = mpsc::unbounded_channel();
+        let client = Self {
+            receptionist: receptionist.clone(),
+            pulls,
+            shutdown: shutdown.clone(),
+            done: CancellationToken::new(),
+        };
         spawn_edge_event_loop(
             ic.control_recv,
-            Arc::clone(&net),
-            receptionist.clone(),
-            Arc::clone(&type_registry),
-            server_node_id.clone(),
-            event_tx,
+            transport,
+            receptionist,
+            type_registry,
+            ic.remote_identity.node_id_string(),
             options.sync_interval,
-            shutdown.clone(),
+            pull_rx,
+            shutdown,
+            client.done.clone(),
         );
 
-        // Trigger immediate pull to populate the local receptionist with public actors
-        let vv = receptionist.version_vector();
-        if let Err(e) = net
-            .send_control(&server_node_id, ControlMessage::RegistrySyncRequest(vv))
+        tokio::time::timeout(FIRST_PULL_TIMEOUT, client.pull())
             .await
-        {
-            tracing::warn!("Failed to send initial sync request to {server_node_id}: {e}");
-        }
+            .map_err(|_| ClusterError::Timeout("the node didn't send its actors".into()))??;
+        Ok(client)
+    }
 
-        Ok(Self {
-            receptionist,
-            net,
-            type_registry,
-            server_node_id,
-            shutdown,
-        })
+    /// Ask the node what has changed, and wait until we know.
+    async fn pull(&self) -> Result<(), ClusterError> {
+        let (done, pulled) = oneshot::channel();
+        // Both only fail if the event loop has ended.
+        let _ = self.pulls.send(done);
+        pulled
+            .await
+            .map_err(|_| ClusterError::Connection("the connection to the node is closed".into()))
     }
 
     /// Look up a public actor by label.
     ///
-    /// Returns `None` if no public actor with this label has been synced yet.
-    /// Use [`lookup_wait`](Self::lookup_wait) to block until the actor appears.
+    /// This uses the list from the last pull, so it can return an actor that has
+    /// stopped since. [`lookup_wait`](Self::lookup_wait) asks the node first.
+    /// Returns `None` once the client is disconnected.
     pub fn lookup<A: Actor + 'static>(&self, label: &str) -> Option<Endpoint<A>> {
         self.receptionist.lookup(label)
     }
@@ -234,19 +259,14 @@ impl MurmerClient {
 
     /// Wait for a public actor to become available.
     ///
-    /// Subscribes to receptionist events, triggers an immediate pull, then
-    /// waits for an `ActorRegistered` event for the given label (or finds it
-    /// already present after the pull). Re-polls the server every 500 ms so
-    /// that actors registered *after* the initial pull are discovered even
-    /// without a periodic `sync_interval` configured.
-    ///
-    /// **Fast path**: if the actor is already synced, returns after one pull
-    /// round-trip (typically sub-millisecond on LAN).
+    /// Asks the node which actors there are, and again every 500 ms until this
+    /// one is there. If it was replaced since the last pull, you get the new one.
     ///
     /// # Errors
     ///
     /// Returns [`ClusterError::Timeout`] if the actor does not appear within
-    /// the given duration.
+    /// the given duration, and [`ClusterError::Connection`] if the client is
+    /// disconnected.
     pub async fn lookup_wait<A: Actor + 'static>(
         &self,
         label: &str,
@@ -273,96 +293,47 @@ impl MurmerClient {
         timeout: Duration,
         find: impl Fn() -> Option<E>,
     ) -> Result<E, ClusterError> {
-        // Fast path: already synced
-        if let Some(ep) = find() {
-            return Ok(ep);
-        }
-
-        // Subscribe before the pull to avoid missing events that arrive while we pull
-        let mut events = self.receptionist.subscribe_events();
-
-        let vv = self.receptionist.version_vector();
-        if let Err(e) = self
-            .net
-            .send_control(
-                &self.server_node_id,
-                ControlMessage::RegistrySyncRequest(vv),
-            )
+        let found = async {
+            loop {
+                self.pull().await?;
+                if let Some(found) = find() {
+                    return Ok(found);
+                }
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
+        };
+        tokio::time::timeout(timeout, found)
             .await
-        {
-            tracing::warn!("lookup_wait: failed to send sync request: {e}");
-        }
-
-        let deadline = tokio::time::Instant::now() + timeout;
-
-        // Re-poll the server periodically in case the actor registers after
-        // our initial pull (the server never pushes unsolicited updates).
-        let mut poll_ticker = tokio::time::interval(Duration::from_millis(500));
-        poll_ticker.tick().await; // skip immediate tick — initial pull already sent
-
-        loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return Err(ClusterError::Timeout(format!(
+            .unwrap_or_else(|_| {
+                Err(ClusterError::Timeout(format!(
                     "actor '{label}' not available after {timeout:?}"
-                )));
-            }
-
-            tokio::select! {
-                result = tokio::time::timeout(remaining, events.recv()) => {
-                    match result {
-                        Ok(Some(ActorEvent::Registered { label: ref l, .. })) if l == label => {
-                            // This label was just registered, so look again now
-                            if let Some(ep) = find() {
-                                return Ok(ep);
-                            }
-                            // Label registered but type doesn't match — keep waiting
-                        }
-                        Ok(Some(_)) => {
-                            // Some other registration event — check our label anyway
-                            if let Some(ep) = find() {
-                                return Ok(ep);
-                            }
-                        }
-                        Ok(None) => {
-                            return Err(ClusterError::Timeout(format!(
-                                "event channel closed while waiting for '{label}'"
-                            )));
-                        }
-                        Err(_elapsed) => {
-                            return Err(ClusterError::Timeout(format!(
-                                "actor '{label}' not available after {timeout:?}"
-                            )));
-                        }
-                    }
-                }
-                _ = poll_ticker.tick() => {
-                    // Re-pull in case the actor registered after our initial request
-                    let vv = self.receptionist.version_vector();
-                    if let Err(e) = self
-                        .net
-                        .send_control(&self.server_node_id, ControlMessage::RegistrySyncRequest(vv))
-                        .await
-                    {
-                        tracing::debug!("lookup_wait: re-poll failed: {e}");
-                    }
-                }
-            }
-        }
+                )))
+            })
     }
 
-    /// Disconnect from the cluster gracefully.
-    ///
-    /// Closes the QUIC connection to the server node and cancels the
-    /// background event loop.
+    /// Disconnect, and wait until the node knows. Takes about 3 seconds if the
+    /// node doesn't answer anymore.
     pub async fn disconnect(self) {
-        self.net.remove_connection(&self.server_node_id).await;
         self.shutdown.cancel();
+        self.done.cancelled().await;
     }
 
-    /// Returns `true` if the client has not been disconnected.
+    /// Returns `false` once the client is disconnected, or has noticed that it
+    /// lost its connection.
+    ///
+    /// If the node shuts down, the client knows right away. If the node is killed
+    /// or the network is down, it takes up to
+    /// [`max_idle_timeout_secs`](TransportTuning::max_idle_timeout_secs).
     pub fn is_connected(&self) -> bool {
         !self.shutdown.is_cancelled()
+    }
+
+    /// Wait until the client is disconnected or loses its connection.
+    ///
+    /// A client doesn't reconnect. Make a new one with
+    /// [`connect`](Self::connect), and look your actors up again.
+    pub async fn closed(&self) {
+        self.shutdown.cancelled().await;
     }
 }
 
@@ -372,20 +343,19 @@ impl MurmerClient {
 
 /// Spawns the Edge client's event loop.
 ///
-/// The loop is intentionally minimal compared to the cluster event loop:
-/// - Processes `RegistrySync` ops from the server (the only relevant message)
-/// - Optionally re-pulls on a timer for long-lived clients
-/// - Ignores all cluster-specific messages (SWIM, spawn, departure)
+/// It applies the ops that the node sends, and asks for them. The node never
+/// sends any on its own. When the loop ends, so does the client.
 #[allow(clippy::too_many_arguments)]
 fn spawn_edge_event_loop(
     control_recv: Box<dyn RecvHalf>,
-    net: Arc<dyn Net>,
+    transport: Arc<Transport>,
     receptionist: Receptionist,
     type_registry: Arc<TypeRegistry>,
     server_node_id: String,
-    event_tx: broadcast::Sender<ClusterEvent>,
     sync_interval: Option<Duration>,
+    mut pull_rx: mpsc::UnboundedReceiver<oneshot::Sender<()>>,
     shutdown: CancellationToken,
+    done: CancellationToken,
 ) {
     let (control_in_tx, mut control_in_rx) = mpsc::unbounded_channel::<(String, ControlMessage)>();
 
@@ -397,55 +367,67 @@ fn spawn_edge_event_loop(
         shutdown.clone(),
     ));
 
-    // Optional periodic pull — runs in its own task so the main loop stays clean
-    let (sync_tick_tx, mut sync_tick_rx) = mpsc::unbounded_channel::<()>();
-    if let Some(interval) = sync_interval {
-        let tx = sync_tick_tx;
-        let shutdown_clone = shutdown.clone();
-        tokio::spawn(async move {
-            let mut timer = tokio::time::interval(interval);
-            timer.tick().await; // skip the immediate first tick; initial pull already sent
-            loop {
-                tokio::select! {
-                    _ = timer.tick() => {
-                        if tx.send(()).is_err() {
-                            break;
-                        }
-                    }
-                    _ = shutdown_clone.cancelled() => break,
-                }
-            }
-        });
-    }
+    let mut sync_timer = sync_interval
+        .map(|every| tokio::time::interval_at(tokio::time::Instant::now() + every, every));
+
+    // Nobody subscribes to cluster events on an edge client, but
+    // `apply_remote_ops` needs somewhere to send them.
+    let (event_tx, _) = broadcast::channel::<ClusterEvent>(1);
+    let net: Arc<dyn Net> = transport.clone();
 
     tokio::spawn(async move {
+        let _done = done.drop_guard();
+        // Whoever waits for a pull, oldest first. The node answers in order, so
+        // the pong for a ping comes after the ops we requested before it.
+        let mut waiting: VecDeque<oneshot::Sender<()>> = VecDeque::new();
+
         loop {
-            tokio::select! {
-                Some((_node_id, msg)) = control_in_rx.recv() => {
-                    if let ControlMessage::RegistrySync(ops) = msg {
-                        apply_remote_ops(
+            let pull = tokio::select! {
+                message = control_in_rx.recv() => {
+                    match message.map(|(_, message)| message) {
+                        Some(ControlMessage::RegistrySync(ops)) => apply_remote_ops(
                             ops,
                             &receptionist,
                             &type_registry,
                             &server_node_id,
                             &event_tx,
                             &net,
-                        );
+                        ),
+                        Some(ControlMessage::Pong) => {
+                            if let Some(waiter) = waiting.pop_front() {
+                                let _ = waiter.send(());
+                            }
+                        }
+                        // The rest is for cluster members.
+                        Some(_) => {}
+                        // The node shuts down, or the connection is lost.
+                        None => break,
                     }
-                    // All other control messages (SWIM, SpawnActor, Departure, etc.)
-                    // are cluster-internal and irrelevant to Edge clients — ignore them.
+                    continue;
                 }
-                Some(()) = sync_tick_rx.recv() => {
-                    let vv = receptionist.version_vector();
-                    if let Err(e) = net
-                        .send_control(&server_node_id, ControlMessage::RegistrySyncRequest(vv))
-                        .await
-                    {
-                        tracing::debug!("Edge periodic sync failed: {e}");
-                    }
-                }
+                Some(waiter) = pull_rx.recv() => Some(waiter),
+                _ = async { sync_timer.as_mut().unwrap().tick().await }, if sync_timer.is_some() => None,
                 _ = shutdown.cancelled() => break,
+            };
+
+            let request = ControlMessage::RegistrySyncRequest(receptionist.version_vector());
+            let mut sent = net.send_control(&server_node_id, request).await;
+            if let Some(waiter) = pull {
+                waiting.push_back(waiter);
+                sent = sent.and(
+                    net.send_control(&server_node_id, ControlMessage::Ping)
+                        .await,
+                );
+            }
+            if sent.is_err() {
+                break;
             }
         }
+
+        tracing::debug!("Disconnected from {server_node_id}");
+        transport.remove_connection(&server_node_id).await;
+        receptionist.prune_node(&server_node_id);
+        shutdown.cancel();
+        transport.close().await;
     });
 }
