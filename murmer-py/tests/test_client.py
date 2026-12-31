@@ -3,6 +3,9 @@
 import asyncio
 import contextlib
 import gc
+import importlib.util
+import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -16,9 +19,10 @@ NOBODY = f"{'0' * 64}@127.0.0.1:1"
 
 
 class Node:
-    def __init__(self, *args):
+    def __init__(self, **options):
+        options.setdefault("ephemeral_key", "key_path" not in options)
         self.process = subprocess.Popen(
-            [sys.executable, Path(__file__).parent / "client_node.py", *args],
+            [sys.executable, Path(__file__).parent / "client_node.py", json.dumps(options)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             text=True,
@@ -41,8 +45,8 @@ class Node:
 
 
 @contextlib.contextmanager
-def run_node(*args):
-    node = Node(*args)
+def run_node(**options):
+    node = Node(**options)
     try:
         yield node
     finally:
@@ -116,6 +120,44 @@ async def test_the_node_goes_away(node, how):
     await client.close()
 
 
+async def test_the_loop_from_the_book(tmp_path, monkeypatch, capsys):
+    path = Path(__file__).parent.parent / "examples" / "client.py"
+    spec = importlib.util.spec_from_file_location("client_example", path)
+    example = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(example)
+    monkeypatch.setattr(example, "COOKIE", COOKIE)
+    printed = []
+
+    async def wait_for_line(line):
+        while line not in printed:
+            printed.extend(capsys.readouterr().out.splitlines())
+            await asyncio.sleep(0.02)
+        printed.clear()
+
+    key = str(tmp_path / "node.key")
+    with run_node(key_path=key) as node:
+        loop = asyncio.create_task(example.stay_connected(node.address))
+        await asyncio.wait_for(wait_for_line("connected"), 10)
+        node.exit()
+        await asyncio.wait_for(wait_for_line("lost the connection"), 10)
+    # The same key and port, so it has the same address.
+    with run_node(key_path=key, listen=node.address.split("@")[1]) as again:
+        assert again.address == node.address
+        await asyncio.wait_for(wait_for_line("connected"), 25)
+        loop.cancel()
+
+
+async def test_codec(node):
+    class Shout(murmer.JsonCodec):
+        def loads(self, data):
+            return super().loads(data).upper()
+
+    async with await connect(node, codec=Shout()) as client:
+        assert await client.lookup("echo").whoami() == "FIRST"
+        assert await client.group("workers").members[0].echo("a") == "A"
+        assert await (await client.wait_for("echo")).echo("b") == "B"
+
+
 async def test_close(node):
     async with await connect(node) as client:
         echo = client.lookup("echo")
@@ -139,20 +181,19 @@ async def test_an_endpoint_or_a_group_keeps_the_client_connected(node):
 
 
 async def test_the_node_refuses(tmp_path):
-    key, allowlist = tmp_path / "client.key", tmp_path / "allowlist"
+    key, allowlist = str(tmp_path / "client.key"), tmp_path / "allowlist"
     allowlist.touch()
-    with run_node(tmp_path / "node.key", allowlist) as node:
+    with run_node(allowlist=str(allowlist)) as node:
         with pytest.raises(murmer.MurmerError, match="is not on its allowlist") as refused:
-            await connect(node, key_path=str(key))
-        # The error has the id that belongs on the list.
-        client_id = str(refused.value).split()[-6]
-        allowlist.write_text(client_id)
-
-    with run_node(tmp_path / "node.key", allowlist) as node:
-        async with await connect(node, key_path=str(key)) as client:
+            await connect(node, key_path=key)
+    # The error has the id that belongs on the list.
+    client_id = re.search(r"(\w+) is not on its allowlist", str(refused.value))[1]
+    allowlist.write_text(client_id)
+    with run_node(allowlist=str(allowlist)) as node:
+        async with await connect(node, key_path=key) as client:
             assert await client.lookup("echo").echo(1) == 1
         with pytest.raises(murmer.MurmerError, match="cookie is wrong"):
-            await murmer.Client.connect(node.address, cookie="wrong", key_path=str(key))
+            await murmer.Client.connect(node.address, cookie="wrong", key_path=key)
 
 
 async def test_nobody_answers():

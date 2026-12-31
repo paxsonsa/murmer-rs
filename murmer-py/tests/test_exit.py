@@ -49,6 +49,30 @@ def test_exit_with_calls_running(call):
         assert done.returncode == 0, done.stderr
 
 
+def test_exit_without_closing_a_client():
+    for _ in range(5):
+        done = run("""
+import asyncio, murmer
+
+class A(murmer.Actor):
+    @murmer.handler
+    async def hang(self):
+        await asyncio.sleep(3600)
+
+async def main():
+    system = await murmer.System.clustered(cookie="exit", ephemeral_key=True)
+    system.start("a", A(), visibility="public")
+    client = await murmer.Client.connect(system.seed_addr, cookie="exit")
+    waiting = [client.wait_closed(), client.lookup("a").hang(), client.wait_for("missing")]
+    tasks = [asyncio.create_task(w) for w in waiting]
+    await asyncio.sleep(0.05)
+    print("done")
+
+asyncio.run(main())
+""")
+        assert (done.returncode, done.stdout) == (0, "done\n"), done.stderr
+
+
 def test_exit_waits_for_a_running_handler():
     done = run("""
 import asyncio, threading, time, murmer

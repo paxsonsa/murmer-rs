@@ -1,10 +1,12 @@
-"""The node for test_client.py: python client_node.py [key_path [allowlist]]
+"""The node for test_client.py. Its argument is a JSON object with options for
+``System.clustered``.
 
 It prints its address. A line on stdin replaces the public actor, and closing stdin
 shuts the node down.
 """
 
 import asyncio
+import json
 import sys
 
 import murmer
@@ -33,10 +35,8 @@ class Echo(murmer.Actor):
         await asyncio.sleep(3600)
 
 
-async def main(key_path=None, allowlist=None):
-    system = await murmer.System.clustered(
-        cookie=COOKIE, key_path=key_path, ephemeral_key=key_path is None, allowlist=allowlist
-    )
+async def main(options):
+    system = await murmer.System.clustered(cookie=COOKIE, **options)
     system.start("echo", Echo("first"), visibility="public")
     system.start("hidden", Echo("hidden"))
     for label in ["worker/0", "worker/1"]:
@@ -55,4 +55,4 @@ async def main(key_path=None, allowlist=None):
 
 
 if __name__ == "__main__":
-    asyncio.run(main(*sys.argv[1:]))
+    asyncio.run(main(json.loads(sys.argv[1])))
