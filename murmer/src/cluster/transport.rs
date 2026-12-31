@@ -49,6 +49,10 @@ pub const MURMER_ALPN: &[u8] = b"murmer/cluster/1";
 /// would let one that never does hold its connection open forever.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long to wait for a stream if the peer doesn't allow any more. Another one
+/// may be about to close.
+const STREAM_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Convert an iroh [`EndpointAddr`] into the seam-neutral [`PeerAddr`] the
 /// [`Net`] trait dials with. This is the iroh→seam direction (the inverse of
 /// what [`Net::connect`] does internally); it lives here, at the iroh boundary,
@@ -668,14 +672,23 @@ impl Net for Transport {
         &self,
         node_id: &str,
     ) -> Result<(Box<dyn SendHalf>, Box<dyn RecvHalf>), ClusterError> {
-        let conns = self.connections.read().await;
-        let nc = conns
-            .get(node_id)
-            .ok_or_else(|| ClusterError::NodeNotFound(node_id.to_string()))?;
-        let (send, recv) = nc
-            .connection
-            .open_bi()
+        // Let go of the lock before waiting for a stream. Nobody can connect or
+        // send a control message while somebody waits for the write lock.
+        let connection = {
+            let conns = self.connections.read().await;
+            let nc = conns
+                .get(node_id)
+                .ok_or_else(|| ClusterError::NodeNotFound(node_id.to_string()))?;
+            nc.connection.clone()
+        };
+        let (send, recv) = tokio::time::timeout(STREAM_TIMEOUT, connection.open_bi())
             .await
+            .map_err(|_| {
+                ClusterError::Timeout(format!(
+                    "{node_id} doesn't allow any more streams, see \
+                     `max_concurrent_bidi_streams` in its `TransportTuning`"
+                ))
+            })?
             .map_err(|e| ClusterError::Connection(e.to_string()))?;
         Ok((Box::new(IrohSend(send)), Box::new(IrohRecv(recv))))
     }

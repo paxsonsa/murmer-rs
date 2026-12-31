@@ -302,3 +302,18 @@ fn calls_fail_if_the_connection_is_broken() {
         );
     }
 }
+
+/// So that Python can raise `ActorUnavailable`.
+#[test]
+fn a_caller_can_tell_that_a_call_was_never_sent() {
+    let answers = call_over(BrokenNet::CannotConnect);
+    for answer in &answers {
+        assert!(
+            matches!(
+                answer,
+                Some(Err(SendError::ResponseDropped | SendError::WireClosed))
+            ),
+            "{answers:?}"
+        );
+    }
+}

@@ -18,8 +18,9 @@ Notes for v0.4.1 and earlier are on the [releases page](https://github.com/paxso
 
 ### Fixed
 
-The first one is for Rust and Python. The rest are only in Rust.
+The first two are for Rust and Python. The rest are only in Rust.
 
+- If a node had more than 1,023 actors, calls to some of them from another node never finished. It could also split the cluster, because the calling node stopped answering the others and they dropped it. murmer opened a stream for every actor it heard about, and a node only allows 1,024 from each peer. Now it opens one when you first call an actor, so it only matters how many different actors you call. A call that can't get a stream fails after 5 seconds and tells you which setting to raise. The nodes that make the calls need this version. ([#110](https://github.com/paxsonsa/murmer-rs/pull/110))
 - A call could wait forever if its actor ended before it got to it. That happened to a call from another node when the actor crashed. On the same node it was rare, because the call had to arrive just as the actor stopped. Now the call fails, and in Python it raises `ActorUnavailable`. The node that runs the actor needs this version. ([#102](https://github.com/paxsonsa/murmer-rs/pull/102))
 - `ctx.reply()` and `ctx.forward()` only worked for typed calls on the same node. If the call came from another node, or was made by name, the caller got whatever the handler returned, which is only a placeholder when you use these. `ctx.reply_sender()` crashed the actor. All three now work for every caller, and [Replying later](https://paxsonsa.github.io/murmer-rs/actors-and-messages.html#replying-later) in the book explains them. The node that runs the actor needs this version. ([#105](https://github.com/paxsonsa/murmer-rs/pull/105))
 - An actor with a restart policy stayed gone for good if it panicked in `on_actor_terminated`, or if its `ActorFactory` panicked while making the replacement. Both now count as a crash, so the policy decides. If it happens in `on_actor_terminated`, watchers on the same node now get `Panicked`. They used to get `Stopped`. ([#106](https://github.com/paxsonsa/murmer-rs/pull/106))

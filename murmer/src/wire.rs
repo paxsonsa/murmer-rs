@@ -503,10 +503,13 @@ impl ResponseRegistry {
         let mut map = self.inner.lock().unwrap();
         let count = map.len() as u64;
         for (call_id, tx) in map.drain() {
-            let _ = tx.send(RemoteResponse {
+            let response = RemoteResponse {
                 call_id,
                 result: Err(error_msg.to_string()),
-            });
+            };
+            if !response.is_dropped() {
+                let _ = tx.send(response);
+            }
         }
         instrument::inflight_calls_set(0.0);
         instrument::dead_letters(count);
