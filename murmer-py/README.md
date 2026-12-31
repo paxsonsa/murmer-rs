@@ -43,7 +43,7 @@ async def main():
 asyncio.run(main())
 ```
 
-The [Python chapter](https://paxsonsa.github.io/murmer-rs/python.html) of the book covers clusters, async handlers, actors in their own process, errors and the rest. There are scripts you can run in [`examples/`](https://github.com/paxsonsa/murmer-rs/tree/main/murmer-py/examples).
+The [Python chapter](https://paxsonsa.github.io/murmer-rs/python.html) of the book covers clusters, clients, async handlers, actors in their own process, errors and the rest. There are scripts you can run in [`examples/`](https://github.com/paxsonsa/murmer-rs/tree/main/murmer-py/examples).
 
 ## Work on it
 

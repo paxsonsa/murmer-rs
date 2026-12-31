@@ -101,7 +101,7 @@ async def test_the_node_goes_away(node, how):
     echo = client.lookup("echo")
     workers = client.group("workers")
     waiting = asyncio.create_task(echo.hang())
-    assert await echo.echo(1) == 1
+    assert await asyncio.to_thread(node.process.stdout.readline) == "hanging\n"
 
     getattr(node, how)()
 

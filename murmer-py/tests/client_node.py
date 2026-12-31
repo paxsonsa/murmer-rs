@@ -32,6 +32,7 @@ class Echo(murmer.Actor):
 
     @murmer.handler
     async def hang(self):
+        print("hanging", flush=True)
         await asyncio.sleep(3600)
 
 

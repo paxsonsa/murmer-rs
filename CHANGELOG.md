@@ -2,6 +2,18 @@
 
 Notes for v0.4.1 and earlier are on the [releases page](https://github.com/paxsonsa/murmer-rs/releases).
 
+## Unreleased
+
+### Added
+
+- Python: `murmer.Client` calls the public actors on a node without joining the cluster. It's for web servers and scripts. See [Calling actors without joining the cluster](https://paxsonsa.github.io/murmer-rs/python.html#calling-actors-without-joining-the-cluster) in the book. ([#112](https://github.com/paxsonsa/murmer-rs/pull/112))
+- Rust: `MurmerClient::group` follows a group's public members on the client's node. ([#112](https://github.com/paxsonsa/murmer-rs/pull/112))
+
+### Changed
+
+- Rust: if nobody answers, `MurmerClient::connect` returns `ClusterError::Timeout`. It used to return `ClusterError::Transport`. ([#112](https://github.com/paxsonsa/murmer-rs/pull/112))
+- When a node refuses another one because of its allowlist, the error has the id that you need to put on the list. ([#112](https://github.com/paxsonsa/murmer-rs/pull/112))
+
 ## 0.7.0
 
 Python can restart an actor when its process dies. This also fixes calls that waited forever, replies that got lost and several bugs in restart policies.
