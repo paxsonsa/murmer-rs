@@ -46,14 +46,18 @@ mod msgpack;
 use std::future::Future;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, LazyLock, PoisonError, RwLock};
+use std::time::Duration;
 
-use murmer::cluster::config::{ClusterConfig, Discovery};
+use murmer::client::{ClientOptions, MurmerClient};
+use murmer::cluster::config::{ClusterConfig, Discovery, TransportTuning};
+use murmer::cluster::error::ClusterError;
+use murmer::cluster::identity_key;
 use murmer::cluster::sync::{SpawnRegistry, TypeRegistry};
 use murmer::prelude::*;
 use murmer::untyped::{self, EncodeResult};
 use murmer::{CallError, Group, UntypedEndpoint};
 use pyo3::create_exception;
-use pyo3::exceptions::{PyException, PyValueError};
+use pyo3::exceptions::{PyException, PyTimeoutError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use pyo3::{IntoPyObjectExt, intern};
@@ -469,16 +473,16 @@ fn resolve_addr(s: &str) -> PyResult<SocketAddr> {
         .ok_or_else(|| PyValueError::new_err(format!("invalid address {s:?}, expected host:port")))
 }
 
-/// Parse a `<endpoint_id>@<host:port>` seed, the same format the Rust examples use.
-fn parse_seed(s: &str) -> PyResult<iroh::EndpointAddr> {
+/// Parse a `<endpoint_id>@<host:port>`, the same format the Rust examples use.
+fn parse_node_addr(s: &str) -> PyResult<iroh::EndpointAddr> {
     let (id, addr) = s.split_once('@').ok_or_else(|| {
         PyValueError::new_err(format!(
-            "invalid seed {s:?}, expected <endpoint_id>@<host:port>"
+            "invalid node address {s:?}, expected <endpoint_id>@<host:port>"
         ))
     })?;
     let id: iroh::EndpointId = id
         .parse()
-        .map_err(|e| PyValueError::new_err(format!("invalid endpoint id in seed {s:?}: {e}")))?;
+        .map_err(|e| PyValueError::new_err(format!("invalid endpoint id in {s:?}: {e}")))?;
     Ok(iroh::EndpointAddr::from_parts(
         id,
         [iroh::TransportAddr::Ip(resolve_addr(addr)?)],
@@ -568,7 +572,7 @@ impl PySystem {
         if !seeds.is_empty() {
             let seeds = seeds
                 .iter()
-                .map(|s| parse_seed(s))
+                .map(|s| parse_node_addr(s))
                 .collect::<PyResult<Vec<_>>>()?;
             builder = builder.seed_nodes(seeds);
         }
@@ -609,12 +613,15 @@ impl PySystem {
                 )));
             }
         };
-        Ok(PyEndpoint(Target::Python(ep)))
+        Ok(PyEndpoint {
+            target: Target::Python(ep),
+            client: None,
+        })
     }
 
     /// Look up an actor by label, local or remote. `None` if not known here.
     fn lookup(&self, label: &str) -> Option<PyEndpoint> {
-        PyEndpoint::to(self.system.lookup_untyped(label)?, &self.system)
+        Origin::System(self.system.clone()).endpoint(self.system.lookup_untyped(label)?)
     }
 
     /// Put an actor on this node in a group.
@@ -637,7 +644,7 @@ impl PySystem {
     fn group(&self, name: &str) -> PyGroup {
         PyGroup {
             group: self.system.group(name),
-            system: self.system.clone(),
+            origin: Origin::System(self.system.clone()),
         }
     }
 
@@ -696,14 +703,167 @@ impl PySystem {
 }
 
 // =============================================================================
+// Client
+// =============================================================================
+
+/// How often a client asks its node which actors there are. Nodes ask each other
+/// just as often.
+const CLIENT_SYNC_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How long a node can be silent before its clients give up on it, in seconds.
+const CLIENT_IDLE_TIMEOUT: u64 = 10;
+
+/// Calls the public actors on one node. Create with `await Client.connect(...)`
+/// from inside a running asyncio loop.
+#[pyclass(name = "Client", module = "murmer._murmer", frozen)]
+pub struct PyClient(Arc<MurmerClient>);
+
+#[pymethods]
+impl PyClient {
+    /// Returns an awaitable resolving to a `Client`.
+    #[staticmethod]
+    fn connect<'py>(
+        py: Python<'py>,
+        address: String,
+        cookie: String,
+        key_path: Option<String>,
+        timeout: f64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let node = parse_node_addr(&address)?;
+        let timeout = duration(timeout)?;
+        murmer::cluster::install_default_crypto();
+        let secret_key = key_path
+            .map(identity_key::load_or_generate)
+            .transpose()
+            .map_err(client_error)?;
+        let options = ClientOptions {
+            type_registry: Some(type_registry()),
+            transport_tuning: TransportTuning {
+                max_idle_timeout_secs: CLIENT_IDLE_TIMEOUT,
+                keep_alive_interval_secs: Some(CLIENT_IDLE_TIMEOUT / 3),
+                ..Default::default()
+            },
+            sync_interval: Some(CLIENT_SYNC_INTERVAL),
+            secret_key,
+        };
+        into_awaitable(py, async move {
+            let client = MurmerClient::connect_with_options(node, cookie, options);
+            match tokio::time::timeout(timeout, client).await {
+                Ok(Ok(client)) => Ok(Self(Arc::new(client))),
+                Err(_) | Ok(Err(ClusterError::Timeout(_))) => {
+                    Err(PyTimeoutError::new_err(format!("no answer from {address}")))
+                }
+                Ok(Err(e)) => Err(client_error(e)),
+            }
+        })
+    }
+
+    fn lookup(&self, label: &str) -> Option<PyEndpoint> {
+        Origin::Client(self.0.clone()).endpoint(self.0.lookup_as(label)?)
+    }
+
+    /// Ask the node for the actor until it's there. Returns an awaitable.
+    fn wait_for<'py>(
+        &self,
+        py: Python<'py>,
+        label: String,
+        timeout: f64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.0.clone();
+        let wait = duration(timeout)?;
+        into_awaitable(py, async move {
+            match client.lookup_as_wait(&label, wait).await {
+                Ok(found) => Origin::Client(client)
+                    .endpoint(found)
+                    .ok_or_else(|| ActorUnavailable::new_err(format!("{label:?} has stopped"))),
+                Err(ClusterError::Timeout(_)) => Err(PyTimeoutError::new_err(format!(
+                    "no public actor {label:?} on that node after {timeout}s"
+                ))),
+                Err(e) => Err(client_error(e)),
+            }
+        })
+    }
+
+    /// Follow a group.
+    fn group(&self, name: &str) -> PyGroup {
+        PyGroup {
+            group: self.0.group(name),
+            origin: Origin::Client(self.0.clone()),
+        }
+    }
+
+    /// Returns an awaitable that finishes when the client is disconnected.
+    fn wait_closed<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.0.clone();
+        into_awaitable(py, async move {
+            client.closed().await;
+            Ok(())
+        })
+    }
+
+    #[getter]
+    fn is_connected(&self) -> bool {
+        self.0.is_connected()
+    }
+
+    /// Disconnect. Returns an awaitable.
+    fn close<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.0.clone();
+        into_awaitable(py, async move {
+            client.disconnect().await;
+            Ok(())
+        })
+    }
+}
+
+fn duration(seconds: f64) -> PyResult<Duration> {
+    Duration::try_from_secs_f64(seconds)
+        .map_err(|e| PyValueError::new_err(format!("invalid timeout {seconds}: {e}")))
+}
+
+fn client_error(e: ClusterError) -> PyErr {
+    match e {
+        ClusterError::Connection(why) => ActorUnavailable::new_err(why),
+        e => MurmerError::new_err(e.to_string()),
+    }
+}
+
+// =============================================================================
 // Group
 // =============================================================================
+
+/// Where a group or an endpoint came from.
+enum Origin {
+    System(Arc<System>),
+    Client(Arc<MurmerClient>),
+}
+
+impl Origin {
+    /// `None` if `any` is a Python actor that has stopped in the meantime.
+    fn endpoint(&self, any: UntypedEndpoint) -> Option<PyEndpoint> {
+        // Decide by the type and not by whether the lookup works. Otherwise a Python
+        // actor that has stopped would look like a Rust one.
+        let target = if any.actor_type() == std::any::type_name::<PyActor>() {
+            Target::Python(match self {
+                Self::System(system) => system.lookup(any.label())?,
+                Self::Client(client) => client.lookup(any.label())?,
+            })
+        } else {
+            Target::Rust(any)
+        };
+        let client = match self {
+            Self::System(_) => None,
+            Self::Client(client) => Some(client.clone()),
+        };
+        Some(PyEndpoint { target, client })
+    }
+}
 
 /// The actors in a group. Each one comes with its label.
 #[pyclass(name = "Group", module = "murmer._murmer", frozen)]
 pub struct PyGroup {
     group: Group,
-    system: Arc<System>,
+    origin: Origin,
 }
 
 #[pymethods]
@@ -723,7 +883,7 @@ impl PyGroup {
 impl PyGroup {
     fn labeled(&self, member: UntypedEndpoint) -> Option<(String, PyEndpoint)> {
         let label = member.label().to_string();
-        Some((label, PyEndpoint::to(member, &self.system)?))
+        Some((label, self.origin.endpoint(member)?))
     }
 }
 
@@ -751,26 +911,15 @@ const WRONG_ARGUMENTS: u8 = 2;
 
 /// A handle to an actor, local or remote.
 #[pyclass(name = "Endpoint", module = "murmer._murmer", frozen)]
-pub struct PyEndpoint(Target);
+pub struct PyEndpoint {
+    target: Target,
+    /// The client it came from. It would disconnect if nobody kept it.
+    client: Option<Arc<MurmerClient>>,
+}
 
 enum Target {
     Python(Endpoint<PyActor>),
     Rust(UntypedEndpoint),
-}
-
-impl PyEndpoint {
-    /// `None` if `any` is a Python actor that has stopped in the meantime.
-    fn to(any: UntypedEndpoint, system: &System) -> Option<Self> {
-        // Decide by the type and not by whether the lookup works. Otherwise a Python
-        // actor that has stopped would look like a Rust one.
-        Some(Self(
-            if any.actor_type() == std::any::type_name::<PyActor>() {
-                Target::Python(system.lookup(any.label())?)
-            } else {
-                Target::Rust(any)
-            },
-        ))
-    }
 }
 
 #[pymethods]
@@ -779,7 +928,7 @@ impl PyEndpoint {
     /// `pack` and its replies through `unpack`.
     #[getter]
     fn is_rust(&self) -> bool {
-        matches!(self.0, Target::Rust(_))
+        matches!(self.target, Target::Rust(_))
     }
 
     /// Send `payload` to handler `method`. Returns an awaitable resolving to
@@ -790,8 +939,11 @@ impl PyEndpoint {
         method: String,
         payload: &[u8],
     ) -> PyResult<Bound<'py, PyAny>> {
+        if self.client.as_ref().is_some_and(|c| !c.is_connected()) {
+            return Err(ActorUnavailable::new_err("the client is not connected"));
+        }
         let payload = payload.to_vec();
-        match &self.0 {
+        match &self.target {
             Target::Python(ep) => {
                 let ep = ep.clone();
                 into_awaitable(py, async move {
@@ -857,6 +1009,7 @@ fn init_logging(filter: &str) -> PyResult<()> {
 fn _murmer(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(init_logging, m)?)?;
     m.add_class::<PySystem>()?;
+    m.add_class::<PyClient>()?;
     m.add_class::<PyGroup>()?;
     m.add_class::<PyEndpoint>()?;
     m.add_function(wrap_pyfunction!(msgpack::pack, m)?)?;

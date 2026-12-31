@@ -3,10 +3,12 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use murmer::cluster::config::{ClusterConfig, Discovery};
+use murmer::cluster::config::{ClusterConfig, Discovery, TransportTuning};
 use murmer::cluster::error::ClusterError;
 use murmer::cluster::sync::{SpawnRegistry, TypeRegistry};
-use murmer::{ClientOptions, Endpoint, MurmerClient, SendError, System};
+use murmer::{
+    ClientOptions, Endpoint, MurmerClient, ReceptionKey, SendError, System, UntypedEndpoint,
+};
 use murmer_cluster_tests::actors::*;
 
 const COOKIE: &str = "edge-client-test";
@@ -18,9 +20,13 @@ async fn a_new_client_knows_the_actors() {
     let node = node(None).await;
     start(&node);
 
+    node.check_in(LABEL, ReceptionKey::<PingPong>::new("pings"));
+
     let client = connect(&node).await;
 
     ping(&client.lookup(LABEL).unwrap()).await.unwrap();
+    let group = client.group::<UntypedEndpoint>("pings");
+    assert_eq!(group.pick().unwrap().label(), LABEL);
 }
 
 #[tokio::test]
@@ -136,6 +142,25 @@ async fn a_refused_client_hears_why() {
         };
         assert!(why.to_string().contains(reason), "{why}");
     }
+}
+
+#[tokio::test]
+async fn connecting_to_nobody_times_out() {
+    let _node = node(None).await;
+    let nobody = iroh::EndpointAddr::new(iroh::SecretKey::generate().public())
+        .with_ip_addr("127.0.0.1:1".parse().unwrap());
+    let options = ClientOptions {
+        transport_tuning: TransportTuning {
+            max_idle_timeout_secs: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let client = MurmerClient::connect_with_options(nobody, COOKIE.into(), options).await;
+
+    let why = client.err().unwrap();
+    assert!(matches!(why, ClusterError::Timeout(_)), "{why}");
 }
 
 /// A file with one key on it.

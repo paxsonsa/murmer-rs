@@ -191,7 +191,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     system.start("subject", Subject, ());
     system.start("doomed", Subject, ());
     system.start("relay", Relay, ());
+    system.start_public("public", Subject, ());
     system.check_in("subject", ReceptionKey::<Subject>::new("models"));
+    system.check_in("public", ReceptionKey::<Subject>::new("public models"));
 
     let (id, addr) = (system.endpoint_id(), system.local_addr());
     println!("seed: {}@{}", id.unwrap(), addr.unwrap());

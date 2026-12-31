@@ -327,3 +327,10 @@ def test_a_list_that_contains_itself():
 def test_a_reply_that_nests_too_deep():
     with pytest.raises(murmer.MurmerError, match="can't read what Rust sent"):
         _murmer.unpack(b"\x91" * 100_000 + b"\xc0")
+
+
+async def test_a_client_calls_a_rust_actor(seed):
+    async with await murmer.Client.connect(seed, cookie="murmer-py-test") as client:
+        assert await client.lookup("public").echo(VALUES) == VALUES
+        assert await client.group("public models").pick().join("a", "b") == "ab"
+        assert client.lookup("subject") is None
