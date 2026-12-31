@@ -2,6 +2,12 @@
 
 Notes for v0.4.1 and earlier are on the [releases page](https://github.com/paxsonsa/murmer-rs/releases).
 
+## Unreleased
+
+### Upgrading
+
+- murmer uses `metrics` 0.25 now. If you use the `monitor` feature and also record your own metrics with the `metrics` crate, change yours to 0.25 too. With 0.24 your code still compiles, but your own metrics are missing from the Prometheus page. ([#114](https://github.com/paxsonsa/murmer-rs/pull/114))
+
 ## 0.7.0
 
 Python can restart an actor when its process dies. This also fixes calls that waited forever, replies that got lost and several bugs in restart policies.
