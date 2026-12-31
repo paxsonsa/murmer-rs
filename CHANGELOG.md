@@ -2,13 +2,18 @@
 
 Notes for v0.4.1 and earlier are on the [releases page](https://github.com/paxsonsa/murmer-rs/releases).
 
-## Unreleased
+## 0.7.0
+
+Python can restart an actor when its process dies. This also fixes calls that waited forever, replies that got lost and several bugs in restart policies.
 
 ### Upgrading
 
-- If your code builds a `DispatchRequest`, use `DispatchRequest::new(invocation, respond_to)`. The struct has a private field now. ([#105](https://github.com/paxsonsa/murmer-rs/pull/105))
+- Change `murmer = "0.6"` to `murmer = "0.7"` in your `Cargo.toml`.
+- You can upgrade from 0.6.1 one node at a time.
+- Python: `start_process` has its own `restart` argument now. If your actor's constructor takes a keyword argument called `restart`, it doesn't get it anymore. Rename it, or pass it by position. ([#99](https://github.com/paxsonsa/murmer-rs/pull/99))
+- If your code builds a `DispatchRequest`, use `DispatchRequest::new(invocation, respond_to)`. Its `respond_to` field is private now. ([#105](https://github.com/paxsonsa/murmer-rs/pull/105))
 - `ClusterMembership`, `FocaRuntime` and `TimerEvent` in `murmer::cluster::membership` are private now. You couldn't get them from a running system, so I doubt anyone used them. `ClusterEvent` is still public. ([#108](https://github.com/paxsonsa/murmer-rs/pull/108))
-- murmer uses foca 2.0 and rand 0.10 now. Nodes on 0.6.1 and on this version can share a cluster. ([#107](https://github.com/paxsonsa/murmer-rs/pull/107))
+- murmer uses foca 2.0 and rand 0.10 now. ([#107](https://github.com/paxsonsa/murmer-rs/pull/107))
 - A simulator seed can give a different run than it did before, because of the new rand. The same seed still gives the same run every time. ([#107](https://github.com/paxsonsa/murmer-rs/pull/107))
 
 ### Added

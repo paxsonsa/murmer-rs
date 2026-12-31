@@ -8,7 +8,7 @@ If you want to write actors in Python, go to the [Python](./python.md) chapter.
 
 ```toml
 [dependencies]
-murmer = "0.6"
+murmer = "0.7"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 ```

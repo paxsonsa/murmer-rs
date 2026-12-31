@@ -1675,7 +1675,7 @@ dependencies = [
 
 [[package]]
 name = "murmer"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "bincode",
@@ -1700,7 +1700,7 @@ dependencies = [
 
 [[package]]
 name = "murmer-macros"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1709,7 +1709,7 @@ dependencies = [
 
 [[package]]
 name = "murmer-py"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "iroh",
  "murmer",
