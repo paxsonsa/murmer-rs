@@ -10,7 +10,7 @@ Enable the `sim` feature:
 
 ```toml
 [dev-dependencies]
-murmer = { version = "0.6", features = ["sim"] }
+murmer = { version = "0.7", features = ["sim"] }
 ```
 
 ## The idea
