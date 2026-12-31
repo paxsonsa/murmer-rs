@@ -74,6 +74,9 @@ jobs:
     needs: [check, test, clippy, fmt]
     runs-on: ubuntu-latest
     environment: crates-io
+    permissions:
+      contents: read
+      id-token: write # Proves to crates.io that this is our release workflow
     # No build cache here. This job can publish, so it shouldn't run anything that
     # another job left behind.
     steps:
@@ -83,11 +86,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
+      # Both crates name this workflow as a trusted publisher on crates.io. The
+      # token lasts 30 minutes, and the action revokes it when the job ends.
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
       - name: Publish murmer-macros
         run: cargo publish -p murmer-macros
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
       - name: Publish murmer
         run: cargo publish -p murmer
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
