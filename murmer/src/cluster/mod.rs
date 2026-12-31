@@ -9,6 +9,7 @@ pub mod membership;
 /// iroh in production, an in-memory fabric in simulation). See the module docs.
 pub mod net;
 pub mod remote;
+pub mod swim_codec;
 pub mod sync;
 pub mod transport;
 

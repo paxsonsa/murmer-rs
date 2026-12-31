@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use foca::{BincodeCodec, Foca, Notification, Runtime, Timer};
+use foca::{Foca, Notification, Runtime, Timer};
 use rand::SeedableRng;
 use tokio::sync::{broadcast, mpsc};
 
@@ -18,7 +18,7 @@ use crate::instrument;
 use crate::runtime::Runtime as SeamRuntime;
 
 use super::config::NodeIdentity;
-use super::framing::{WIRE_CONFIG, WireConfig};
+use super::swim_codec::SwimCodec;
 
 // =============================================================================
 // CLUSTER EVENTS — observable state changes in the cluster
@@ -193,8 +193,7 @@ pub(crate) fn spawn_timer_manager(
 
 /// Wraps foca to provide SWIM-based cluster membership.
 pub struct ClusterMembership {
-    pub foca:
-        Foca<NodeIdentity, BincodeCodec<WireConfig>, rand::rngs::StdRng, foca::NoCustomBroadcast>,
+    pub foca: Foca<NodeIdentity, SwimCodec, rand::rngs::StdRng, foca::NoCustomBroadcast>,
     pub event_tx: broadcast::Sender<ClusterEvent>,
 }
 
@@ -210,7 +209,7 @@ impl ClusterMembership {
     ) -> Self {
         let config = foca::Config::simple();
         let rng = rand::rngs::StdRng::seed_from_u64(foca_seed);
-        let foca = Foca::new(identity, config, rng, BincodeCodec(WIRE_CONFIG));
+        let foca = Foca::new(identity, config, rng, SwimCodec);
 
         Self { foca, event_tx }
     }
