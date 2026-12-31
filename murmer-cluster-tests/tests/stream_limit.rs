@@ -46,9 +46,19 @@ async fn a_node_that_is_out_of_streams_stays_in_the_cluster() {
         answered.push(n);
     }
 
-    // The other calls are waiting for a stream now. That must not keep the node
-    // from accepting a connection.
+    // The other calls wait 5 seconds for a stream now. That must not keep the
+    // node from accepting a connection.
     let third = node("third", Some(&caller)).await;
+    let joined = async {
+        loop {
+            match events[1].recv().await.unwrap() {
+                ClusterEvent::NodeJoined(node) if node.name == "third" => break,
+                _ => {}
+            }
+        }
+    };
+    let joined = tokio::time::timeout(Duration::from_secs(3), joined).await;
+    joined.expect("no node can join while a call waits for a stream");
     third.start("third", PingPong, PingPongState::new("third"));
     ping(find(&caller, "third").await).await.unwrap();
 
