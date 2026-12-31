@@ -1,5 +1,6 @@
 //! `ctx.reply()`, `ctx.reply_sender()` and `ctx.forward()`, however the call got
 //! to the actor.
+#![cfg(feature = "sim")]
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};

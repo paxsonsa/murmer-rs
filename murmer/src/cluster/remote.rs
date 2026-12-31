@@ -12,8 +12,9 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::instrument;
 use crate::runtime::Runtime;
-use crate::{RemoteInvocation, RemoteResponse, ResponseRegistry};
+use crate::{RemoteInvocation, RemoteResponse, ResponseRegistry, SendError};
 
+use super::error::ClusterError;
 use super::framing::{self, FrameCodec, StreamInit};
 use super::net::{Net, RecvHalf};
 
@@ -23,10 +24,14 @@ use super::net::{Net, RecvHalf};
 
 /// Bridges a local `Endpoint::Remote`'s wire channel to a QUIC stream.
 ///
-/// 1. Opens a bidirectional QUIC stream to the remote node
-/// 2. Sends `StreamInit { actor_label }` as the first frame
-/// 3. Reads RemoteInvocations from `invocation_rx`, serializes, writes to stream
-/// 4. Reads RemoteResponses from the stream, routes to ResponseRegistry
+/// 1. Waits for the first RemoteInvocation from `invocation_rx`
+/// 2. Opens a bidirectional QUIC stream to the remote node
+/// 3. Sends `StreamInit { actor_label }` as the first frame
+/// 4. Serializes the invocations and writes them to the stream
+/// 5. Reads RemoteResponses from the stream, routes to ResponseRegistry
+///
+/// A node only allows a number of streams at once, so actors that nobody calls
+/// must not take one.
 ///
 /// **Fail-fast:** If any I/O operation fails, or the remote node closes the
 /// stream, the task exits, failing all pending responses so callers see the
@@ -68,19 +73,41 @@ async fn write_invocations(
     invocation_rx: &mut mpsc::UnboundedReceiver<RemoteInvocation>,
     response_registry: &ResponseRegistry,
 ) -> String {
+    let closed = format!("actor stream to {remote_node_id} for {actor_label} closed");
+    let Some(mut call) = invocation_rx.recv().await else {
+        return closed;
+    };
+
     // Open a stream to the remote node
-    let (mut send, recv) = match net.open_actor_stream(remote_node_id).await {
-        Ok(streams) => {
-            instrument::stream_opened();
-            streams
+    let (mut send, recv) = loop {
+        let why = match net.open_actor_stream(remote_node_id).await {
+            Ok(streams) => break streams,
+            Err(e) => e,
+        };
+        tracing::error!("Failed to open actor stream to {remote_node_id} for {actor_label}: {why}");
+
+        let ClusterError::Timeout(_) = why else {
+            // The remote node is gone, and no call got to it.
+            return SendError::ResponseDropped.to_string();
+        };
+
+        // The remote node is out of streams. A later call may get one, so only
+        // fail the calls that are here now.
+        let mut waiting = Some(call);
+        while let Some(call) = waiting {
+            response_registry.complete(RemoteResponse {
+                call_id: call.call_id,
+                result: Err(why.to_string()),
+            });
+            instrument::dead_letters(1);
+            waiting = invocation_rx.try_recv().ok();
         }
-        Err(e) => {
-            tracing::error!(
-                "Failed to open actor stream to {remote_node_id} for {actor_label}: {e}"
-            );
-            return format!("connection to {remote_node_id} unavailable: {e}");
+        match invocation_rx.recv().await {
+            Some(next) => call = next,
+            None => return closed,
         }
     };
+    instrument::stream_opened();
 
     // Send StreamInit
     let init = StreamInit {
@@ -111,15 +138,8 @@ async fn write_invocations(
 
     // Write invocations to the stream using the lean wire format.
     // The payload bytes are written directly — no double-serialization.
-    loop {
-        let invocation = tokio::select! {
-            biased;
-            // The remote node closed the stream. It won't answer anything we
-            // write now, and the write itself may still succeed.
-            _ = &mut reader_ended => break,
-            invocation = invocation_rx.recv() => invocation,
-        };
-        let Some(invocation) = invocation else { break };
+    let mut next = Some(call);
+    while let Some(invocation) = next {
         let frame = framing::encode_invocation_frame(
             invocation.call_id,
             &invocation.message_type,
@@ -130,13 +150,20 @@ async fn write_invocations(
             tracing::error!("Actor stream write failed for {actor_label}: {e} — closing stream");
             break;
         }
+        next = tokio::select! {
+            biased;
+            // The remote node closed the stream. It won't answer anything we
+            // write now, and the write itself may still succeed.
+            _ = &mut reader_ended => break,
+            invocation = invocation_rx.recv() => invocation,
+        };
     }
 
     // Clean up: finish the send side and abort the response reader.
     let _ = send.finish();
     reader_handle.abort();
     instrument::stream_closed();
-    format!("actor stream to {remote_node_id} for {actor_label} closed")
+    closed
 }
 
 /// Read RemoteResponses from the QUIC stream and route them via ResponseRegistry.
