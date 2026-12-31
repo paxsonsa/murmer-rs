@@ -296,8 +296,12 @@ pub struct TransportTuning {
 
     /// Maximum concurrent bidirectional streams per connection.
     ///
-    /// Each remote actor gets its own QUIC stream, so this limits how many
-    /// actors on a single remote node can be communicated with simultaneously.
+    /// This is how many streams a peer can open to this node. It needs one for
+    /// each actor here that it has called, and one for the connection itself. A
+    /// call to one more actor waits 5 seconds for a stream and then fails.
+    ///
+    /// A peer gives a stream back when it hears that the actor is gone. It can
+    /// use them again once that adds up to more than 1/8 of the limit.
     ///
     /// Default: **1024**.
     pub max_concurrent_bidi_streams: u32,

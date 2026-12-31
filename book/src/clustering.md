@@ -179,15 +179,17 @@ The networking layer is built on **iroh** (a QUIC stack) and **SWIM** (via the `
   <img src="diagram-stream-architecture.svg" alt="QUIC stream multiplexing: Node Alpha → per-actor streams → Node Beta" style="width:100%">
 </p>
 
-When a remote actor's endpoint is accessed:
+When you call a remote actor:
 
-1. A dedicated QUIC stream is opened to the remote node for that actor.
-2. The stream stays open as long as it's active (not idle).
+1. The first call opens a QUIC stream to the remote node for that actor. Actors you never call don't take one.
+2. The stream stays open for later calls until the actor is gone or the connection is lost.
 3. On the receiving end, a stream handler deserializes incoming messages, looks up the target actor via the receptionist, and forwards them.
-4. Each stream binds to a single actor — messages for other actors result in an error and stream closure.
-5. The stream subscribes to the actor's lifecycle via the receptionist. If the actor enters a negative state (stopped, dead), the stream closes with an error.
+4. Each stream is for a single actor.
+5. If the actor stops or the connection is lost, the calls that are still waiting for an answer fail.
 
 An actor on a node might have multiple inbound streams, but the mailbox system ensures messages are processed in order of arrival.
+
+By default a node allows 1,024 streams from each peer, and the connection itself takes one. So a program can call up to 1,023 different actors on one node. A call to one more waits 5 seconds for a stream and then fails with an error that names the setting. If you need more, raise `max_concurrent_bidi_streams` in the `TransportTuning` of the node that runs the actors. You can only do that from Rust for now.
 
 ### Registry replication
 
