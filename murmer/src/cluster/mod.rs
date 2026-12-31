@@ -9,7 +9,7 @@ pub mod membership;
 /// iroh in production, an in-memory fabric in simulation). See the module docs.
 pub mod net;
 pub mod remote;
-pub mod swim_codec;
+mod swim_codec;
 pub mod sync;
 pub mod transport;
 
@@ -32,7 +32,7 @@ use crate::{
 use config::{ClusterConfig, NodeClass, NodeIdentity};
 use error::ClusterError;
 use framing::ControlMessage;
-use membership::{ClusterEvent, ClusterMembership, FocaRuntime, TimerEvent, spawn_timer_manager};
+use membership::{ClusterEvent, ClusterMembership, FocaRuntime, spawn_timer_manager};
 use net::{ConnectionEvent, IncomingConnection, Net, NodeId, PeerAddr};
 use sync::{SpawnRegistry, TypeRegistry};
 use transport::Transport;
@@ -283,11 +283,7 @@ impl ClusterSystem {
             discovery::start_discovery(&identity, &config.discovery, shutdown.clone());
 
         // Initialize SWIM membership
-        let membership = ClusterMembership::new(
-            identity.clone(),
-            event_tx.clone(),
-            runtime.derive_seed("foca-prng"),
-        );
+        let membership = ClusterMembership::new(identity.clone(), runtime.derive_seed("foca-prng"));
 
         let type_registry = Arc::new(type_registry);
         let spawn_registry = Arc::new(spawn_registry);
@@ -485,7 +481,7 @@ fn spawn_event_loop(
 ) {
     // Channels for the foca runtime
     let (swim_tx, mut swim_rx) = mpsc::unbounded_channel::<(NodeIdentity, Vec<u8>)>();
-    let (timer_tx, mut timer_rx) = mpsc::unbounded_channel::<TimerEvent>();
+    let (timer_tx, mut timer_rx) = mpsc::unbounded_channel();
     let (control_in_tx, mut control_in_rx) = mpsc::unbounded_channel::<(String, ControlMessage)>();
 
     // Bridge for outbound connections: discovery spawns connect(), sends the
@@ -564,9 +560,9 @@ fn spawn_event_loop(
                 }
 
                 // ── Foca timer events ───────────────────────────────────
-                Some(timer_event) = timer_rx.recv() => {
+                Some(timer) = timer_rx.recv() => {
                     let _ = membership.foca.handle_timer(
-                        timer_event.timer,
+                        timer,
                         &mut runtime,
                     );
                 }

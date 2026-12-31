@@ -1,11 +1,10 @@
 //! SWIM-based cluster membership via the `foca` crate.
 //!
-//! [`ClusterMembership`] wraps a `Foca` instance and translates its
+//! `ClusterMembership` wraps a `Foca` instance and translates its
 //! protocol notifications into [`ClusterEvent`]s that drive the rest
 //! of the cluster system (connection management, receptionist sync, etc.).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use foca::{Foca, Notification, Runtime, Timer};
@@ -68,18 +67,11 @@ pub enum ClusterEvent {
 // TIMER EVENTS — bridge foca timers onto the runtime seam
 // =============================================================================
 
-#[derive(Debug)]
-pub struct TimerEvent {
-    pub timer: Timer<NodeIdentity>,
-    pub timer_id: u64,
-}
-
 /// Commands sent from `FocaRuntime` to the centralized timer manager task.
 pub(crate) enum TimerCommand {
     /// Schedule a timer to fire after the given duration.
     Insert {
         timer: Timer<NodeIdentity>,
-        timer_id: u64,
         delay: Duration,
     },
     /// Cancel all pending timers (used during shutdown).
@@ -93,7 +85,7 @@ pub(crate) enum TimerCommand {
 struct Scheduled {
     deadline: Duration,
     seq: u64,
-    event: TimerEvent,
+    timer: Timer<NodeIdentity>,
 }
 
 impl PartialEq for Scheduled {
@@ -121,7 +113,7 @@ impl PartialOrd for Scheduled {
 /// drops its `cmd_tx` — so teardown stays clean (no per-timer task leak).
 pub(crate) fn spawn_timer_manager(
     runtime: Arc<dyn SeamRuntime>,
-    timer_tx: mpsc::UnboundedSender<TimerEvent>,
+    timer_tx: mpsc::UnboundedSender<Timer<NodeIdentity>>,
 ) -> mpsc::UnboundedSender<TimerCommand> {
     use std::cmp::Reverse;
     use std::collections::BinaryHeap;
@@ -154,11 +146,11 @@ pub(crate) fn spawn_timer_manager(
                 biased;
                 cmd = cmd_rx.recv() => {
                     match cmd {
-                        Some(TimerCommand::Insert { timer, timer_id, delay }) => {
+                        Some(TimerCommand::Insert { timer, delay }) => {
                             heap.push(Reverse(Scheduled {
                                 deadline: now + delay,
                                 seq,
-                                event: TimerEvent { timer, timer_id },
+                                timer,
                             }));
                             seq += 1;
                         }
@@ -174,7 +166,7 @@ pub(crate) fn spawn_timer_manager(
                     while let Some(Reverse(s)) = heap.peek() {
                         if s.deadline <= now {
                             let Reverse(s) = heap.pop().unwrap();
-                            let _ = timer_tx.send(s.event);
+                            let _ = timer_tx.send(s.timer);
                         } else {
                             break;
                         }
@@ -192,9 +184,8 @@ pub(crate) fn spawn_timer_manager(
 // =============================================================================
 
 /// Wraps foca to provide SWIM-based cluster membership.
-pub struct ClusterMembership {
+pub(crate) struct ClusterMembership {
     pub foca: Foca<NodeIdentity, SwimCodec, rand::rngs::StdRng, foca::NoCustomBroadcast>,
-    pub event_tx: broadcast::Sender<ClusterEvent>,
 }
 
 impl ClusterMembership {
@@ -202,16 +193,12 @@ impl ClusterMembership {
     /// suspicion jitter). Callers pass `runtime.derive_seed("foca-prng")`: fresh
     /// entropy under `TokioRuntime` (production stays randomized), a reproducible
     /// value under `SimRuntime` (deterministic membership).
-    pub fn new(
-        identity: NodeIdentity,
-        event_tx: broadcast::Sender<ClusterEvent>,
-        foca_seed: u64,
-    ) -> Self {
+    pub fn new(identity: NodeIdentity, foca_seed: u64) -> Self {
         let config = foca::Config::simple();
         let rng = rand::rngs::StdRng::seed_from_u64(foca_seed);
         let foca = Foca::new(identity, config, rng, SwimCodec);
 
-        Self { foca, event_tx }
+        Self { foca }
     }
 }
 
@@ -226,14 +213,13 @@ impl ClusterMembership {
 /// - `submit_after()`: schedules a timer as a `runtime.sleep` task (so foca
 ///   timers fire on the virtual clock under `SimRuntime`, and on real time under
 ///   Tokio) via the centralized [`spawn_timer_manager`] task.
-pub struct FocaRuntime {
+pub(crate) struct FocaRuntime {
     event_tx: broadcast::Sender<ClusterEvent>,
     local_identity: NodeIdentity,
     /// Outbound SWIM data: (target_addr, data)
     swim_tx: mpsc::UnboundedSender<(NodeIdentity, Vec<u8>)>,
     /// Command channel to the centralized timer manager task.
     timer_cmd_tx: mpsc::UnboundedSender<TimerCommand>,
-    timer_id_counter: AtomicU64,
 }
 
 impl FocaRuntime {
@@ -248,7 +234,6 @@ impl FocaRuntime {
             local_identity,
             swim_tx,
             timer_cmd_tx,
-            timer_id_counter: AtomicU64::new(0),
         }
     }
 
@@ -297,10 +282,8 @@ impl Runtime<NodeIdentity> for FocaRuntime {
     }
 
     fn submit_after(&mut self, event: Timer<NodeIdentity>, after: Duration) {
-        let timer_id = self.timer_id_counter.fetch_add(1, Ordering::SeqCst);
         let _ = self.timer_cmd_tx.send(TimerCommand::Insert {
             timer: event,
-            timer_id,
             delay: after,
         });
     }
@@ -319,33 +302,31 @@ mod tests {
 
     #[tokio::test]
     async fn timer_manager_fires_timer() {
-        let (timer_tx, mut timer_rx) = mpsc::unbounded_channel::<TimerEvent>();
+        let (timer_tx, mut timer_rx) = mpsc::unbounded_channel::<Timer<NodeIdentity>>();
         let cmd_tx = spawn_timer_manager(Arc::new(TokioRuntime), timer_tx);
 
         cmd_tx
             .send(TimerCommand::Insert {
-                timer: Timer::ProbeRandomMember(0),
-                timer_id: 1,
+                timer: Timer::ProbeRandomMember(1),
                 delay: Duration::from_millis(10),
             })
             .unwrap();
 
-        let event = tokio::time::timeout(Duration::from_secs(1), timer_rx.recv())
+        let timer = tokio::time::timeout(Duration::from_secs(1), timer_rx.recv())
             .await
             .expect("timer should fire within 1s")
             .expect("channel should not close");
-        assert_eq!(event.timer_id, 1);
+        assert_eq!(timer, Timer::ProbeRandomMember(1));
     }
 
     #[tokio::test]
     async fn timer_manager_cancel_all_prevents_firing() {
-        let (timer_tx, mut timer_rx) = mpsc::unbounded_channel::<TimerEvent>();
+        let (timer_tx, mut timer_rx) = mpsc::unbounded_channel::<Timer<NodeIdentity>>();
         let cmd_tx = spawn_timer_manager(Arc::new(TokioRuntime), timer_tx);
 
         cmd_tx
             .send(TimerCommand::Insert {
-                timer: Timer::ProbeRandomMember(0),
-                timer_id: 1,
+                timer: Timer::ProbeRandomMember(1),
                 delay: Duration::from_millis(200),
             })
             .unwrap();
@@ -358,14 +339,13 @@ mod tests {
     #[tokio::test]
     async fn timer_manager_fires_in_deadline_order() {
         // Insert out of order; the heap must deliver by (deadline, seq).
-        let (timer_tx, mut timer_rx) = mpsc::unbounded_channel::<TimerEvent>();
+        let (timer_tx, mut timer_rx) = mpsc::unbounded_channel::<Timer<NodeIdentity>>();
         let cmd_tx = spawn_timer_manager(Arc::new(TokioRuntime), timer_tx);
 
-        for (timer_id, ms) in [(1u64, 60u64), (2, 20), (3, 40)] {
+        for (token, ms) in [(1, 60u64), (2, 20), (3, 40)] {
             cmd_tx
                 .send(TimerCommand::Insert {
-                    timer: Timer::ProbeRandomMember(0),
-                    timer_id,
+                    timer: Timer::ProbeRandomMember(token),
                     delay: Duration::from_millis(ms),
                 })
                 .unwrap();
@@ -373,13 +353,17 @@ mod tests {
 
         let mut order = Vec::new();
         for _ in 0..3 {
-            let ev = tokio::time::timeout(Duration::from_secs(1), timer_rx.recv())
+            let timer = tokio::time::timeout(Duration::from_secs(1), timer_rx.recv())
                 .await
                 .expect("timer fires")
                 .expect("channel open");
-            order.push(ev.timer_id);
+            order.push(timer);
         }
-        assert_eq!(order, vec![2, 3, 1], "earliest deadline first");
+        assert_eq!(
+            order,
+            [2, 3, 1].map(Timer::ProbeRandomMember),
+            "earliest deadline first"
+        );
     }
 
     /// The linchpin of the pump-only multi-node convergence proof: foca emits
@@ -401,8 +385,7 @@ mod tests {
 
         let local =
             NodeIdentity::new_seeded("local", NodeId("local-id".into()), "127.0.0.1", 7001, 1);
-        let mut membership =
-            ClusterMembership::new(local.clone(), event_tx.clone(), rt.derive_seed("foca-prng"));
+        let mut membership = ClusterMembership::new(local.clone(), rt.derive_seed("foca-prng"));
 
         let (swim_tx, _swim_rx) = mpsc::unbounded_channel();
         let (timer_tx, _timer_rx) = mpsc::unbounded_channel();

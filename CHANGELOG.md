@@ -7,7 +7,8 @@ Notes for v0.4.1 and earlier are on the [releases page](https://github.com/paxso
 ### Upgrading
 
 - If your code builds a `DispatchRequest`, use `DispatchRequest::new(invocation, respond_to)`. The struct has a private field now. ([#105](https://github.com/paxsonsa/murmer-rs/pull/105))
-- murmer uses foca 2.0 and rand 0.10 now. This is a breaking change if your code uses `ClusterMembership.foca`, because that field has a new type. Nodes on 0.6.1 and on this version can share a cluster. ([#107](https://github.com/paxsonsa/murmer-rs/pull/107))
+- `ClusterMembership`, `FocaRuntime` and `TimerEvent` in `murmer::cluster::membership` are private now. You couldn't get them from a running system, so I doubt anyone used them. `ClusterEvent` is still public. ([#108](https://github.com/paxsonsa/murmer-rs/pull/108))
+- murmer uses foca 2.0 and rand 0.10 now. Nodes on 0.6.1 and on this version can share a cluster. ([#107](https://github.com/paxsonsa/murmer-rs/pull/107))
 - A simulator seed can give a different run than it did before, because of the new rand. The same seed still gives the same run every time. ([#107](https://github.com/paxsonsa/murmer-rs/pull/107))
 
 ### Added
