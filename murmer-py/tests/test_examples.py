@@ -29,7 +29,7 @@ OUTPUT = {
     "worker_pool.py": ["primes below 200000: 17984"],
 }
 # These need another program running, so they have a test of their own.
-IN_PAIRS = {"cluster_counter.py", "call_rust.py", "embedder.py"}
+IN_PAIRS = {"client.py", "cluster_counter.py", "call_rust.py", "embedder.py"}
 
 
 def run(name, *args):
@@ -59,6 +59,18 @@ def test_cluster_counter():
         first = run("cluster_counter.py", "call", seed)
         second = run("cluster_counter.py", "call", seed)
         assert first + second == [f"count: {n}" for n in range(1, 7)]
+    finally:
+        server.kill()
+        server.communicate()
+
+
+def test_client():
+    server = subprocess.Popen(
+        [sys.executable, EXAMPLES / "client.py", "serve"], stdout=subprocess.PIPE, text=True
+    )
+    try:
+        address = server.stdout.readline().removeprefix("address: ").strip()
+        assert run("client.py", "greet", address, "ada") == ["hello ada"]
     finally:
         server.kill()
         server.communicate()

@@ -350,6 +350,50 @@ async fn wait_for<A: Actor + 'static>(system: &System, label: &str) -> Option<En
 
 Call `system.shutdown().await` before the program ends, so the other nodes hear that this one left.
 
+### Programs that only call actors
+
+A web server or a script doesn't have to be a node. It can connect to one node as a client and call the public actors there. In Python that's `murmer.Client`, which needs a murmer newer than 0.7.0:
+
+```python
+import asyncio
+import os
+
+import murmer
+
+
+class Greeter(murmer.Actor):
+    @murmer.handler
+    def greet(self, name: str) -> str:
+        return f"hello {name}"
+
+
+async def greet(address: str, name: str) -> str:
+    cookie = os.environ["MURMER_COOKIE"]
+    async with await murmer.Client.connect(address, cookie=cookie) as client:
+        greeter = await client.wait_for("greeter/main")
+        return await greeter.greet(name)
+
+
+async def main():
+    cookie = os.environ["MURMER_COOKIE"]
+    async with await murmer.System.clustered(cookie=cookie, ephemeral_key=True) as system:
+        system.start("greeter/main", Greeter(), visibility="public")
+        assert await greet(system.seed_addr, "ada") == "hello ada"
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+- Start the actor with `visibility="public"`, or `start_public` in Rust. Clients can't see any others.
+- A client only reaches actors on the node it's connected to.
+- Share one client in the whole process. Don't connect for every request.
+- A client doesn't reconnect. In a program that keeps running, wait for `client.wait_closed()` in a loop and then connect again.
+
+In Rust it's `MurmerClient`. The edge clients chapter below shows how to use it.
+
+### Node keys and addresses
+
 - **Every node needs its own key file.** The default is `./murmer-node.key`, so two nodes started in the same folder look like one node and the cluster breaks. Add `*.key` to `.gitignore`, because anyone who has the file can pretend to be that node.
 - To reach a node from another machine, listen on `0.0.0.0:<port>` and set `advertise` to the address the others should use. `127.0.0.1` only works on one machine.
 - An actor you start on a node that has already joined can take 5 seconds to show up on the others. Wait for it. Don't treat the first empty `lookup` as an error.
@@ -368,7 +412,6 @@ Call `system.shutdown().await` before the program ends, so the other nodes hear 
 
 Don't try to build these around it without asking the user:
 
-- Edge clients in Python. They only exist in Rust.
 - Saving an actor's state. It's gone when the actor stops, so write it to a file or a database yourself.
 
 ## More detail

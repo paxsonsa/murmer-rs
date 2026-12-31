@@ -4,6 +4,8 @@ Not everything that talks to a murmer cluster needs to be a cluster member. A RE
 
 **Edge clients** fill that role. A `MurmerClient` connects to any cluster node, pulls the set of public actors, and exposes the same `Endpoint<A>` API you already know — without any of the cluster machinery behind it.
 
+This chapter is about Rust. In Python, use [`murmer.Client`](./python.md#calling-actors-without-joining-the-cluster).
+
 Like every connection in murmer, an edge client dials the server **by key**: you give it the server node's iroh endpoint address (its endpoint id plus a host:port hint), not a bare socket address. Get the server's endpoint id by running `murmer id` on it.
 
 ```rust,ignore
@@ -69,7 +71,7 @@ It doesn't see public actors on other nodes, because nodes don't forward calls f
 let client = MurmerClient::connect(server, "cluster-cookie").await?;
 ```
 
-`connect` returns once the client has the node's list of public actors, so you can look them up right away. The cookie must be the same as the node's. If the node refuses the client, the error says whether it was the cookie or the allowlist.
+`connect` returns once the client has the node's list of public actors, so you can look them up right away. The cookie must be the same as the node's. If the node refuses the client, the error says whether it was the cookie or the allowlist. If nobody answers, you get `ClusterError::Timeout`.
 
 Keep the client for as long as you use the endpoints you got from it. Dropping it disconnects it, and then calls to those endpoints fail.
 
@@ -147,6 +149,17 @@ let embedder = client
     .lookup_as_wait::<Embedder>("embedder", Duration::from_secs(5))
     .await?;
 ```
+
+### `group`: every public member on the node
+
+```rust,ignore
+let embedders = client.group::<Embedder>("embedders");
+if let Some(embedder) = embedders.pick() {
+    let vector = embedder.embed("hello".into()).await?;
+}
+```
+
+This follows a [group](./discovery.md#groups-with-different-types), but only its public members on the node that the client is connected to. Like `lookup`, it uses the list the client has, so set a `sync_interval` if you keep the group.
 
 ## Usage patterns
 

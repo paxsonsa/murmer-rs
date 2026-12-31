@@ -144,6 +144,8 @@ let ep = client
     .await?;
 ```
 
+Python has [`murmer.Client`](https://paxsonsa.github.io/murmer-rs/python.html#calling-actors-without-joining-the-cluster) for this.
+
 See the [Edge Clients](https://paxsonsa.github.io/murmer-rs/edge-clients.html) chapter in the book for the full API, visibility model, and scalability details.
 
 ## Python

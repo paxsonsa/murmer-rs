@@ -43,6 +43,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "Actor",
+    "Client",
     "ActorUnavailable",
     "Codec",
     "Context",
@@ -427,6 +428,87 @@ async def _wait_until(find: Callable[[], Any], timeout: float, problem: str) -> 
             raise TimeoutError(f"{problem} after {timeout}s")
         await asyncio.sleep(0.02)
     return found
+
+
+# =============================================================================
+# Client
+# =============================================================================
+
+
+class Client:
+    """Calls the public actors on one node, without joining the cluster. Create one
+    with ``await Client.connect(...)`` from inside a running asyncio loop.
+
+    It stays connected for as long as you keep it, or an endpoint or group you got
+    from it. It doesn't reconnect: once the connection is lost, calls raise
+    ``ActorUnavailable`` and you need a new client.
+    """
+
+    def __init__(self, raw: _native.Client, codec: Codec) -> None:
+        self._raw = raw
+        self._codec = codec
+
+    @classmethod
+    async def connect(
+        cls,
+        address: str,
+        *,
+        cookie: str,
+        key_path: str | None = None,
+        codec: Codec | None = None,
+        timeout: float = 10.0,
+    ) -> "Client":
+        """Connect to a node. ``address`` is the node's ``seed_addr``, and ``cookie``
+        and ``codec`` have to be the ones that the node uses.
+
+        A client gets a new key every time. If the node has an allowlist, pass a
+        ``key_path`` and put that key's id on the list. murmer creates the file if
+        it's missing. Two clients can't use the same key at once, because the node
+        disconnects the first one.
+
+        Raises ``TimeoutError`` if nobody answers, and ``MurmerError`` with the
+        reason if the node refuses.
+        """
+        raw = await _native.Client.connect(address, cookie, key_path, timeout)
+        return cls(raw, codec or JsonCodec())
+
+    def lookup(self, label: str) -> Endpoint | None:
+        """Find a public actor by label. ``None`` if the client doesn't know it.
+
+        The client asks the node for changes every 5 seconds, so this can miss a new
+        actor or return one that has just stopped. ``wait_for`` asks the node first.
+        """
+        raw = self._raw.lookup(label)
+        return None if raw is None else Endpoint(raw, self._codec, label)
+
+    async def wait_for(self, label: str, timeout: float = 10.0) -> Endpoint:
+        """Ask the node for a public actor until it's there, then return its endpoint."""
+        return Endpoint(await self._raw.wait_for(label, timeout), self._codec, label)
+
+    def group(self, name: str) -> Group:
+        """Follow a group. It has the group's public members on the node."""
+        return Group(self._raw.group(name), self._codec, name)
+
+    async def wait_closed(self) -> None:
+        """Wait until the client is closed or loses its connection."""
+        await self._raw.wait_closed()
+
+    @property
+    def is_connected(self) -> bool:
+        """``False`` once the client is closed or has noticed that it lost its
+        connection. If the node dies without a word, that takes 10 to 13 seconds.
+        """
+        return self._raw.is_connected
+
+    async def close(self) -> None:
+        """Disconnect from the node."""
+        await self._raw.close()
+
+    async def __aenter__(self) -> "Client":
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        await self.close()
 
 
 # =============================================================================

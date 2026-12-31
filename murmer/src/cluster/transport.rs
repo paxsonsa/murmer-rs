@@ -25,8 +25,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use iroh::endpoint::{
-    Connection, ConnectionError, IdleTimeout, Incoming, QuicTransportConfig, RecvStream, VarInt,
-    presets,
+    ConnectError, ConnectingError, Connection, ConnectionError, IdleTimeout, Incoming,
+    QuicTransportConfig, RecvStream, VarInt, presets,
 };
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr};
 use tokio::sync::{RwLock, mpsc};
@@ -286,6 +286,23 @@ impl Transport {
             node_metadata: self.node_metadata.clone(),
             is_edge_client: self.is_edge_client,
         }
+    }
+
+    /// Why the peer closed the connection, if it did that because it refuses us.
+    fn refusal(&self, connection: &Connection) -> Option<ClusterError> {
+        let Some(ConnectionError::ApplicationClosed(close)) = connection.close_reason() else {
+            return None;
+        };
+        let why = match close.error_code.into_inner() {
+            1 => "the cookie is wrong".to_string(),
+            2 => "it uses another protocol version".to_string(),
+            3 => format!("{} is not on its allowlist", self.identity.endpoint_id),
+            _ => return None,
+        };
+        Some(ClusterError::HandshakeFailed(format!(
+            "{} refused the connection: {why}",
+            connection.remote_id()
+        )))
     }
 
     /// Validate a peer's handshake: cookie, protocol version, and — critically —
@@ -597,7 +614,17 @@ impl Net for Transport {
             .endpoint
             .connect(endpoint_addr, MURMER_ALPN)
             .await
-            .map_err(|e| ClusterError::Transport(e.to_string()))?;
+            .map_err(|e| match e {
+                ConnectError::Connecting {
+                    source:
+                        ConnectingError::ConnectionError {
+                            source: ConnectionError::TimedOut,
+                            ..
+                        },
+                    ..
+                } => ClusterError::Timeout(format!("no answer from {target_id}")),
+                e => ClusterError::Transport(e.to_string()),
+            })?;
 
         let our_handshake = self.handshake_payload();
         let frame = framing::encode_message(&ControlMessage::Handshake(our_handshake))
@@ -618,7 +645,7 @@ impl Net for Transport {
         };
         let (send, peer_handshake, recv) = handshake
             .await
-            .map_err(|e| refusal(&connection).unwrap_or(e))?;
+            .map_err(|e| self.refusal(&connection).unwrap_or(e))?;
 
         self.validate_handshake(&connection, &peer_handshake, target_id)?;
 
@@ -749,23 +776,6 @@ fn new_connection_wins(
     we_are_lower: bool,
 ) -> bool {
     existing_dialed_by_us != new_dialed_by_us && new_dialed_by_us == we_are_lower
-}
-
-/// Why the peer closed the connection, if it did that because it refuses us.
-fn refusal(connection: &Connection) -> Option<ClusterError> {
-    let Some(ConnectionError::ApplicationClosed(close)) = connection.close_reason() else {
-        return None;
-    };
-    let why = match close.error_code.into_inner() {
-        1 => "the cookie is wrong",
-        2 => "it uses another protocol version",
-        3 => "our key is not on its allowlist",
-        _ => return None,
-    };
-    Some(ClusterError::HandshakeFailed(format!(
-        "{} refused the connection: {why}",
-        connection.remote_id()
-    )))
 }
 
 /// Fail if the peer takes longer than [`HANDSHAKE_TIMEOUT`].

@@ -78,6 +78,7 @@ use crate::cluster::net::{Net, RecvHalf, run_control_stream_reader};
 use crate::cluster::sync::{TypeRegistry, apply_remote_ops};
 use crate::cluster::transport::{Transport, peer_addr};
 use crate::endpoint::Endpoint;
+use crate::group::Group;
 use crate::receptionist::{Receptionist, ReceptionistConfig, RemoteCaller};
 use crate::untyped::UntypedEndpoint;
 
@@ -261,6 +262,16 @@ impl MurmerClient {
         self.receptionist.lookup_as(label)
     }
 
+    /// Follow a group. It has the group's public members on the node.
+    ///
+    /// Like [`lookup`](Self::lookup), it only knows what the last pull brought. If
+    /// you keep the group, set a [`sync_interval`](ClientOptions::sync_interval).
+    ///
+    /// See [`Receptionist::group`].
+    pub fn group<E: From<UntypedEndpoint>>(&self, name: &str) -> Group<E> {
+        self.receptionist.group(name)
+    }
+
     /// Wait for a public actor to become available.
     ///
     /// Asks the node which actors there are, and again every 500 ms until this
@@ -317,7 +328,9 @@ impl MurmerClient {
 
     /// Disconnect, and wait until the node knows. If the node doesn't answer
     /// anymore, this gives up after a few seconds at most.
-    pub async fn disconnect(self) {
+    ///
+    /// After this, calls to the endpoints you got from the client fail.
+    pub async fn disconnect(&self) {
         self.shutdown.cancel();
         self.done.cancelled().await;
     }

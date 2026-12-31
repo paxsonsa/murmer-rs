@@ -213,6 +213,48 @@ If the actor's node goes away, that counts as stopped too. News from another nod
 
 Nobody is waiting for a reply from `on_actor_terminated`, so if it raises, the exception goes to Python's `logging`.
 
+## Calling actors without joining the cluster
+
+A web server or a script often only needs to call actors, and it doesn't have to be a node for that. `murmer.Client` connects to one node and calls the actors there. You need a murmer newer than 0.7.0.
+
+Clients only see public actors, so start the actor with `visibility="public"`:
+
+```python
+{{#include ../../murmer-py/examples/client.py:serve}}
+```
+
+The client needs that node's address and the cookie:
+
+```python
+{{#include ../../murmer-py/examples/client.py:greet}}
+```
+
+`examples/client.py` has both programs. With `ephemeral_key=True` the address changes every time the node starts. For a real node, use a `key_path` and a fixed port in `listen`.
+
+`lookup` uses the list of actors that the client already has. The client asks the node for changes every 5 seconds. If the actor may have started after that, use `await client.wait_for(label)`, which asks the node first. `client.group(name)` gives you a [group](#groups) with its public members on that node.
+
+A client can't reach actors on other nodes. Connect to the node that has the actor, or put a public actor on this node that calls the other one.
+
+One client is enough for a whole process, because it can make many calls at once. Don't connect again for every web request.
+
+### When the connection is lost
+
+A client doesn't reconnect. Once it has lost its connection, calls raise `ActorUnavailable`, `lookup` returns `None` and you need a new client. If your program keeps running, connect in a loop:
+
+```python
+{{#include ../../murmer-py/examples/client.py:stay_connected}}
+```
+
+If the node shuts down, the client knows right away. If someone kills the node or the network goes down, it takes 10 to 13 seconds.
+
+### When a client can't connect
+
+`connect` raises `TimeoutError` if nobody answers within 10 seconds, or within the `timeout` you pass. If the node refuses the client, you get a `MurmerError` that says whether it was the cookie or the [allowlist](./administration.md#the-allowlist).
+
+A client makes a new key every time, so it can't be on an allowlist. Pass `key_path="client.key"` to give it one that stays the same. murmer creates the file, and the error has the id to put on the list. Two clients can't use the same key at once, so every process needs its own file.
+
+A client isn't a way to let in people you don't trust. Anyone who has the cookie can also [join as a full node](./edge-clients.md#visibility-controlling-what-edge-clients-see).
+
 ## Calling a Rust actor
 
 You call a Rust actor the same way you call a Python one. This one keeps count of what's in stock:
@@ -427,7 +469,7 @@ On my Mac, counting the primes below 2,000,000 takes 7.9 seconds with one worker
 |---|---|
 | `murmer.HandlerError` | The handler raised, or the constructor did in `start_process`. `type_name`, `message` and `traceback` describe the original exception as text. For a Rust actor, it [returned an `Err`](#when-a-rust-handler-fails). |
 | `murmer.UnknownHandler` | The actor has no handler with that name. |
-| `murmer.ActorUnavailable` | The actor has stopped, its own process died, or its node is gone. You also get it from `pick` if the group is empty. If you started the actor with [`restart=True`](#restarting-an-actor-that-crashed), the next call can work again. |
+| `murmer.ActorUnavailable` | The actor has stopped, its own process died, or its node is gone. You also get it from `pick` if the group is empty, and from a [client](#calling-actors-without-joining-the-cluster) that lost its connection. If you started the actor with [`restart=True`](#restarting-an-actor-that-crashed), the next call can work again. |
 | `murmer.MurmerError` | The base class for the others. You get it directly if the connection breaks or a remote actor stops while you're calling it. |
 
 To catch every way of losing an actor, catch `HandlerError` first and then `MurmerError`:
@@ -443,7 +485,7 @@ except murmer.MurmerError as err:
 
 An actor keeps running after its handler raises. That's different from Rust, where a panic stops the actor and [supervision](./supervision.md) takes over.
 
-If a node dies, calls that are waiting on it fail after about 5 seconds. A call has no timeout of its own, so wrap it in `asyncio.wait_for` if you need one.
+If a node dies, calls that are waiting on it fail after about 5 seconds, or 10 to 13 seconds if a client made them. A call has no timeout of its own, so wrap it in `asyncio.wait_for` if you need one.
 
 murmer doesn't retry anything for you. When a connection breaks you can't tell whether the handler ran, so only retry calls that are safe to run twice.
 
@@ -457,7 +499,7 @@ By default murmer encodes arguments and return values as JSON. They have to be J
 system = murmer.System.local(codec=murmer.PickleCodec())
 ```
 
-Unpickling runs code the sender picked, so only use it if you trust every node in the cluster. All the Python nodes have to use the same codec.
+Unpickling runs code the sender picked, so only use it if you trust every node in the cluster and every client. All the Python nodes and clients have to use the same codec.
 
 You can write your own. A codec is any object with `dumps(obj) -> bytes` and `loads(data) -> obj`.
 
@@ -473,7 +515,7 @@ Other nodes can see and call your actors by default. Pass `visibility="private"`
 system.start("node/cache", Cache(), visibility="private")
 ```
 
-There's also `"public"`, which shows an actor to [edge clients](./edge-clients.md) too. Those have to be written in Rust for now.
+There's also `"public"`, which shows an actor to [clients](#calling-actors-without-joining-the-cluster) too.
 
 ## Logs
 
@@ -487,6 +529,5 @@ It takes the same filters as `tracing`, so `"warn,murmer::cluster=debug"` works 
 
 ## What doesn't work yet
 
-- There's no edge client. A Python program has to join the cluster as a full node.
 - murmer can only [restart](#restarting-an-actor-that-crashed) an actor that has its own process, and only when that process dies. You can't ask for a restart when a handler raises.
 - `lookup` doesn't check types. It returns whatever actor has that label.
