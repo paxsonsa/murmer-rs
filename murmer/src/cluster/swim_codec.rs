@@ -12,10 +12,10 @@ use super::framing::WIRE_CONFIG;
 /// because nodes on murmer 0.6 use it. The data comes from other machines, so
 /// it decodes with the limit in [`WIRE_CONFIG`].
 #[derive(Debug, Clone, Copy)]
-pub struct SwimCodec;
+pub(crate) struct SwimCodec;
 
 #[derive(Debug, thiserror::Error)]
-pub enum SwimCodecError {
+pub(crate) enum SwimCodecError {
     #[error("could not encode a SWIM message: {0}")]
     Encode(#[from] bincode::error::EncodeError),
     #[error("could not decode a SWIM message: {0}")]
