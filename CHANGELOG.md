@@ -10,11 +10,13 @@ Notes for v0.4.1 and earlier are on the [releases page](https://github.com/paxso
 - `ClusterMembership`, `FocaRuntime` and `TimerEvent` in `murmer::cluster::membership` are private now. You couldn't get them from a running system, so I doubt anyone used them. `ClusterEvent` is still public. ([#108](https://github.com/paxsonsa/murmer-rs/pull/108))
 - murmer uses foca 2.0 and rand 0.10 now. Nodes on 0.6.1 and on this version can share a cluster. ([#107](https://github.com/paxsonsa/murmer-rs/pull/107))
 - A simulator seed can give a different run than it did before, because of the new rand. The same seed still gives the same run every time. ([#107](https://github.com/paxsonsa/murmer-rs/pull/107))
+- Edge clients in Rust: dropping a `MurmerClient` disconnects it now, so keep it for as long as you use the endpoints you got from it. `ClientOptions` has a new field, `secret_key`. If your code lists every field, add it or end with `..Default::default()`. ([#111](https://github.com/paxsonsa/murmer-rs/pull/111))
 
 ### Added
 
 - Python: `start_process(..., restart=True)` starts a new process when an actor's process dies. The label, the groups and the endpoints keep working on every node. The state is lost, and so is the call it was working on. murmer gives up if it dies again after 5 restarts in a row. See [Restarting an actor that crashed](https://paxsonsa.github.io/murmer-rs/python.html#restarting-an-actor-that-crashed) in the book. ([#99](https://github.com/paxsonsa/murmer-rs/pull/99))
 - Rust: `start_public_with_config` and `start_private_with_config` start a public or private actor with a restart policy. Before, every actor that could restart was internal. ([#100](https://github.com/paxsonsa/murmer-rs/pull/100))
+- Rust: an edge client can have its own key, so you can put it on a node's allowlist. Before, it made a new key every time. `client.closed()` waits until the connection is lost, so your program can connect again. See [Edge Clients](https://paxsonsa.github.io/murmer-rs/edge-clients.html). ([#111](https://github.com/paxsonsa/murmer-rs/pull/111))
 
 ### Fixed
 
@@ -29,6 +31,11 @@ The first two are for Rust and Python. The rest are only in Rust.
 - If you started an actor with a label that another actor on the same node had, both disappeared from the registry. Now the new one replaces the old one. This also happened if the old one had crashed and was waiting to restart. ([#100](https://github.com/paxsonsa/murmer-rs/pull/100))
 - If you stopped an actor that had crashed and was waiting to restart, it came back anyway. Now it stays stopped, unless its policy is `Permanent`. ([#100](https://github.com/paxsonsa/murmer-rs/pull/100))
 - The delay before a restart never went back down, so an actor that crashes every ten minutes ended up waiting 30 seconds each time. Now the delay starts over once the actor has run for a whole `window` without crashing. ([#100](https://github.com/paxsonsa/murmer-rs/pull/100))
+- `MurmerClient::connect` returned before the client had the list of actors, so a `lookup` right after it found nothing. Now it waits for the list. ([#111](https://github.com/paxsonsa/murmer-rs/pull/111))
+- `lookup_wait` on an edge client could return an actor that had stopped, even if a new one had taken its place. Now it asks the node first. ([#111](https://github.com/paxsonsa/murmer-rs/pull/111))
+- An edge client didn't notice when it lost its connection. `is_connected` stayed `true` and `lookup` kept returning actors that it couldn't reach. ([#111](https://github.com/paxsonsa/murmer-rs/pull/111))
+- A node kept some memory for every edge client that had ever connected, until you restarted the node. This one matters for Python nodes too, if Rust clients connect to them. ([#111](https://github.com/paxsonsa/murmer-rs/pull/111))
+- When a node refuses a connection, the error says if the cookie is wrong or the key isn't on the allowlist. It used to say `connection lost`. ([#111](https://github.com/paxsonsa/murmer-rs/pull/111))
 
 ## 0.6.1
 

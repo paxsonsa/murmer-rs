@@ -19,14 +19,18 @@
 //! use murmer::client::{MurmerClient, ClientOptions};
 //! use std::time::Duration;
 //!
+//! // The node's id comes from `murmer id`.
+//! let address: std::net::SocketAddr = "10.0.0.5:9000".parse()?;
+//! let server = iroh::EndpointAddr::new(node_id).with_ip_addr(address);
+//!
 //! // Short-lived: connect, use, disconnect
-//! let client = MurmerClient::connect("10.0.0.5:9000".parse()?, "cluster-cookie").await?;
+//! let client = MurmerClient::connect(server.clone(), "cluster-cookie").await?;
 //! let ep = client.lookup::<UserService>("api/users").unwrap();
 //! let user = ep.send(GetUser { id: 42 }).await?;
 //!
 //! // Long-lived gateway: refresh every 30 seconds
 //! let client = MurmerClient::connect_with_options(
-//!     "10.0.0.5:9000".parse()?,
+//!     server,
 //!     "cluster-cookie".into(),
 //!     ClientOptions {
 //!         sync_interval: Some(Duration::from_secs(30)),
@@ -311,8 +315,8 @@ impl MurmerClient {
             })
     }
 
-    /// Disconnect, and wait until the node knows. Takes about 3 seconds if the
-    /// node doesn't answer anymore.
+    /// Disconnect, and wait until the node knows. If the node doesn't answer
+    /// anymore, this gives up after a few seconds at most.
     pub async fn disconnect(self) {
         self.shutdown.cancel();
         self.done.cancelled().await;
@@ -322,8 +326,9 @@ impl MurmerClient {
     /// lost its connection.
     ///
     /// If the node shuts down, the client knows right away. If the node is killed
-    /// or the network is down, it takes up to
-    /// [`max_idle_timeout_secs`](TransportTuning::max_idle_timeout_secs).
+    /// or the network is down, it takes about
+    /// [`max_idle_timeout_secs`](TransportTuning::max_idle_timeout_secs), which
+    /// is 30 seconds by default.
     pub fn is_connected(&self) -> bool {
         !self.shutdown.is_cancelled()
     }

@@ -271,8 +271,7 @@ impl Transport {
         &self.identity
     }
 
-    /// Close the endpoint and wait until the peers know. Takes about 3 seconds if
-    /// one doesn't answer.
+    /// Close the endpoint and wait until the peers know, for a few seconds at most.
     pub(crate) async fn close(&self) {
         self.endpoint.close().await;
     }

@@ -22,11 +22,6 @@ let user = ep.send(GetUser { id: 42 }).await?;
 client.disconnect().await;
 ```
 
-> The edge client generates a fresh ephemeral key on each run. If the server runs
-> with an [enforced allowlist](./administration.md#the-allowlist), that ephemeral
-> key won't be admitted. Either run edge clients against `Open`-mode nodes, or
-> give the client a persistent, allowlisted key.
-
 ## Visibility: controlling what Edge clients see
 
 Every actor has a **visibility** that controls who can look it up and call it. You set this at startup time on the server side:
@@ -74,7 +69,48 @@ It doesn't see public actors on other nodes, because nodes don't forward calls f
 let client = MurmerClient::connect(server, "cluster-cookie").await?;
 ```
 
-The cluster cookie must match the server's cookie or the handshake will be rejected.
+`connect` returns once the client has the node's list of public actors, so you can look them up right away. The cookie must be the same as the node's. If the node refuses the client, the error says whether it was the cookie or the allowlist.
+
+Keep the client for as long as you use the endpoints you got from it. Dropping it disconnects it, and then calls to those endpoints fail.
+
+### Keys and allowlists
+
+A client makes a new key every time it connects. A node with an [enforced allowlist](./administration.md#the-allowlist) won't let that key in, so give the client one that stays the same:
+
+```rust,ignore
+use murmer::cluster::identity_key;
+use murmer::{ClientOptions, MurmerClient};
+
+let options = ClientOptions {
+    secret_key: Some(identity_key::load_or_generate("client.key")?),
+    ..Default::default()
+};
+let client = MurmerClient::connect_with_options(server, "cluster-cookie".into(), options).await?;
+```
+
+Run `murmer id --key client.key` and add the id it prints to the node's allowlist.
+
+Two clients can't use the same key at once. When the second one connects, the node closes the first one's connection. If you run several processes, give each of them its own key.
+
+### When the connection is lost
+
+A client doesn't reconnect. Once the connection is lost, `is_connected` returns `false`, `lookup` returns `None` and calls fail. `closed` waits for that to happen, so a program that keeps running can connect again:
+
+```rust,ignore
+loop {
+    match MurmerClient::connect(server.clone(), "cluster-cookie").await {
+        Ok(client) => {
+            // Look your actors up here, and start using them.
+            client.closed().await;
+            println!("lost the connection");
+        }
+        Err(e) => println!("can't connect: {e}"),
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+}
+```
+
+If the node shuts down, the client knows right away. If the node is killed or the network goes down, it takes about 30 seconds. You can set `max_idle_timeout_secs` in the `transport_tuning` of `ClientOptions` to find out sooner.
 
 ### Requirements
 
@@ -82,7 +118,7 @@ The server must be started with `System::clustered()` — Edge clients connect v
 
 ## Looking up actors
 
-### `lookup` — instant, returns None if not synced yet
+### `lookup`: instant, uses the list the client has
 
 ```rust,ignore
 if let Some(ep) = client.lookup::<UserService>("api/users") {
@@ -90,9 +126,9 @@ if let Some(ep) = client.lookup::<UserService>("api/users") {
 }
 ```
 
-Returns `None` if the actor hasn't been synced to the client yet. Use this after an initial sync has had time to complete.
+The list comes from the last time the client asked the node. That's when it connected, unless you use `lookup_wait` or set a `sync_interval`. So this can return `None` for a new actor, or give you one that has stopped since. Calls to an actor that has stopped fail.
 
-### `lookup_wait` — blocks until the actor appears
+### `lookup_wait`: waits until the actor appears
 
 ```rust,ignore
 let ep = client
@@ -100,9 +136,7 @@ let ep = client
     .await?;
 ```
 
-Triggers an immediate pull, then waits for the actor to appear — either from that pull's response or a subsequent one. Re-polls the server every 500 ms. Returns `ClusterError::Timeout` if the actor doesn't appear within the deadline.
-
-**Fast path**: if the actor is already synced, `lookup_wait` returns after one pull round-trip (typically sub-millisecond on LAN).
+Asks the node for its list first, and then again every 500 ms until the actor is there. If the actor was stopped and started again, you get the new one. Returns `ClusterError::Timeout` if the actor doesn't appear within the deadline, and `ClusterError::Connection` if the client has lost its connection.
 
 ### `lookup_as` and `lookup_as_wait`
 
@@ -122,9 +156,6 @@ Ideal for CLI tools, integration tests, and one-off queries. Pulls on connect, u
 
 ```rust,ignore
 let client = MurmerClient::connect(addr, cookie).await?;
-
-// Give the initial pull a moment to arrive
-tokio::time::sleep(Duration::from_millis(50)).await;
 
 let ep = client.lookup::<UserService>("api/users").unwrap();
 let result = ep.send(GetUser { id: 1 }).await?;
@@ -177,7 +208,7 @@ Edge client                     Cluster node
     │◀── RegistrySync(new ops) ──────│
 ```
 
-After the first sync, subsequent pulls return only the delta — O(new ops), not O(all ops). 1000 idle Edge clients add near-zero server overhead: no SWIM membership, no server-initiated fan-out, no per-client state.
+After the first sync, subsequent pulls return only the delta — O(new ops), not O(all ops). 1000 idle Edge clients add near-zero server overhead: no SWIM membership, no server-initiated fan-out.
 
 ## Scalability characteristics
 
@@ -186,7 +217,7 @@ After the first sync, subsequent pulls return only the delta — O(new ops), not
 | SWIM membership | Edge clients are **not** added to SWIM — no failure detection overhead |
 | Server-initiated sync | Skipped for Edge clients — they pull on their own schedule |
 | Disconnect | Silent — no cluster alarm, no actor pruning, no SWIM event |
-| Server state per client | None — the server is stateless with respect to each Edge client |
+| Server state per client | Only its connection, until it disconnects |
 | Wire overhead (idle) | Zero — the server never initiates contact |
 
 ## Full example

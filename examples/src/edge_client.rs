@@ -148,13 +148,11 @@ mod tests {
             MetricsState { request_count: 0 },
         );
 
-        // Connect a short-lived Edge client (pull once on connect)
+        // Connect a short-lived Edge client. It has the list of actors when
+        // `connect` returns.
         let client = MurmerClient::connect(server_addr, "edge-client-example")
             .await
             .unwrap();
-
-        // Give the pull response a moment to arrive
-        tokio::time::sleep(Duration::from_millis(200)).await;
 
         // Edge client can look up the public greeter
         let ep = client.lookup::<GreetingActor>("api/greet");
@@ -183,8 +181,7 @@ mod tests {
 
     // ── Test 2: lookup_wait resolves for a late-registering actor ─────────
 
-    /// `lookup_wait` subscribes to receptionist events and resolves as soon
-    /// as the requested actor's OpLog sync arrives — even if the actor
+    /// `lookup_wait` keeps asking the node, so it finds the actor even if it
     /// didn't exist when the client connected.
     #[tokio::test]
     async fn test_lookup_wait_for_late_actor() {
@@ -208,7 +205,7 @@ mod tests {
         assert!(client.lookup::<GreetingActor>("api/greet").is_none());
 
         // Register the actor 300 ms after the client connected, concurrently
-        // with lookup_wait so the wait resolves as soon as the pull response lands.
+        // with lookup_wait.
         let (ep_result, _) = tokio::join!(
             client.lookup_wait::<GreetingActor>("api/greet", Duration::from_secs(5)),
             async {
