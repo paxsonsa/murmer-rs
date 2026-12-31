@@ -116,7 +116,11 @@ Not everything that talks to your cluster needs to join it. Use `MurmerClient` t
 ```rust,ignore
 use murmer::MurmerClient;
 
-let client = MurmerClient::connect("10.0.0.5:9000".parse()?, "cluster-cookie").await?;
+// The node's id comes from `murmer id`.
+let address: std::net::SocketAddr = "10.0.0.5:9000".parse()?;
+let server = iroh::EndpointAddr::new(node_id).with_ip_addr(address);
+
+let client = MurmerClient::connect(server, "cluster-cookie").await?;
 let ep = client.lookup::<UserService>("api/users").unwrap();
 let user = ep.send(GetUser { id: 42 }).await?;
 client.disconnect().await;

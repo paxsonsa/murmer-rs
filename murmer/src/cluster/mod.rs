@@ -956,6 +956,7 @@ async fn handle_new_connection(
     let conn = incoming.connection;
     let nid = node_id.clone();
     let receptionist_for_streams = receptionist.clone();
+    let net_for_streams = Arc::clone(net);
     let accept_rt = Arc::clone(rt);
     rt.spawn(Box::pin(async move {
         loop {
@@ -982,6 +983,11 @@ async fn handle_new_connection(
                         }
                         None => {
                             tracing::debug!("Peer {nid} stopped accepting streams");
+                            // SWIM tells us when a member is gone. Nothing does
+                            // that for a client.
+                            if is_edge_client {
+                                net_for_streams.remove_connection(&nid).await;
+                            }
                             break;
                         }
                     }

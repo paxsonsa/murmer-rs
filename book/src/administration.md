@@ -175,6 +175,6 @@ allowlist before it sends the cookie.
 
 Edge clients (see [Edge Clients](./edge-clients.md)) generate a fresh ephemeral key
 on each run, since they only dial out and never accept connections. If the server
-runs with an enforced allowlist, that ephemeral key is not admitted. Either point
-edge clients at nodes running in `Open` mode, or give the client a persistent key
-and add it to the server's allowlist like any other peer.
+runs with an enforced allowlist, that ephemeral key is not admitted. Give the client
+[a key of its own](./edge-clients.md#keys-and-allowlists) and add it to the server's
+allowlist like any other peer, or point the client at a node running in `Open` mode.

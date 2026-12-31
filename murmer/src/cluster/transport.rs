@@ -25,7 +25,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use iroh::endpoint::{
-    Connection, IdleTimeout, Incoming, QuicTransportConfig, RecvStream, VarInt, presets,
+    Connection, ConnectionError, IdleTimeout, Incoming, QuicTransportConfig, RecvStream, VarInt,
+    presets,
 };
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr};
 use tokio::sync::{RwLock, mpsc};
@@ -268,6 +269,11 @@ impl Transport {
     /// This node's identity, with the port it is actually bound to.
     pub fn identity(&self) -> &NodeIdentity {
         &self.identity
+    }
+
+    /// Close the endpoint and wait until the peers know, for a few seconds at most.
+    pub(crate) async fn close(&self) {
+        self.endpoint.close().await;
     }
 
     fn handshake_payload(&self) -> HandshakePayload {
@@ -593,21 +599,26 @@ impl Net for Transport {
             .await
             .map_err(|e| ClusterError::Transport(e.to_string()))?;
 
-        // Open the control stream (stream 0) and send our handshake.
-        let (mut send, recv) = connection
-            .open_bi()
-            .await
-            .map_err(|e| ClusterError::Connection(e.to_string()))?;
-
         let our_handshake = self.handshake_payload();
         let frame = framing::encode_message(&ControlMessage::Handshake(our_handshake))
             .map_err(ClusterError::Serialization)?;
-        send.write_all(&frame)
-            .await
-            .map_err(|e| ClusterError::Transport(e.to_string()))?;
+        let handshake = async {
+            // Open the control stream (stream 0) and send our handshake.
+            let (mut send, recv) = connection
+                .open_bi()
+                .await
+                .map_err(|e| ClusterError::Connection(e.to_string()))?;
+            send.write_all(&frame)
+                .await
+                .map_err(|e| ClusterError::Transport(e.to_string()))?;
 
-        // Read the peer's handshake response — recv stream stays alive.
-        let (peer_handshake, recv) = in_time(read_handshake(recv)).await?;
+            // Read the peer's handshake response — recv stream stays alive.
+            let (peer_handshake, recv) = in_time(read_handshake(recv)).await?;
+            Ok((send, peer_handshake, recv))
+        };
+        let (send, peer_handshake, recv) = handshake
+            .await
+            .map_err(|e| refusal(&connection).unwrap_or(e))?;
 
         self.validate_handshake(&connection, &peer_handshake, target_id)?;
 
@@ -738,6 +749,23 @@ fn new_connection_wins(
     we_are_lower: bool,
 ) -> bool {
     existing_dialed_by_us != new_dialed_by_us && new_dialed_by_us == we_are_lower
+}
+
+/// Why the peer closed the connection, if it did that because it refuses us.
+fn refusal(connection: &Connection) -> Option<ClusterError> {
+    let Some(ConnectionError::ApplicationClosed(close)) = connection.close_reason() else {
+        return None;
+    };
+    let why = match close.error_code.into_inner() {
+        1 => "the cookie is wrong",
+        2 => "it uses another protocol version",
+        3 => "our key is not on its allowlist",
+        _ => return None,
+    };
+    Some(ClusterError::HandshakeFailed(format!(
+        "{} refused the connection: {why}",
+        connection.remote_id()
+    )))
 }
 
 /// Fail if the peer takes longer than [`HANDSHAKE_TIMEOUT`].
