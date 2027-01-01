@@ -38,7 +38,8 @@ pub const FRAME_READ_BUF: usize = 8192;
 /// Messages exchanged on the control stream (stream 0) of each node connection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ControlMessage {
-    /// First message on a new connection — mutual authentication.
+    /// First message on a new connection, once both sides have proved that they
+    /// have the cookie.
     Handshake(HandshakePayload),
     /// Opaque SWIM protocol bytes (foca).
     Swim(Vec<u8>),
@@ -116,14 +117,13 @@ pub struct SpawnRequest {
 
 /// The handshake payload exchanged when two nodes first connect.
 ///
-/// In addition to authentication (cookie) and capability negotiation
-/// (type_manifest, protocol_version), this carries the node's class and
-/// metadata so the orchestrator can make placement decisions immediately
-/// after a node joins the cluster.
+/// Nodes only send this to a peer that has proved it has the cookie. Besides
+/// what they need to agree on (type_manifest, protocol_version), it carries the
+/// node's class and metadata, so the orchestrator can make placement decisions
+/// immediately after a node joins the cluster.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HandshakePayload {
     pub identity: NodeIdentity,
-    pub cookie: String,
     pub type_manifest: Vec<String>,
     pub protocol_version: u32,
     /// This node's role in the cluster (Worker, Coordinator, Edge, etc.).
@@ -143,8 +143,9 @@ pub struct HandshakePayload {
     pub is_edge_client: bool,
 }
 
-/// Current protocol version.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// Current protocol version. [`MURMER_ALPN`](super::transport::MURMER_ALPN) has it
+/// too, and that's what makes nodes with different versions refuse each other.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 // =============================================================================
 // ACTOR STREAM MESSAGES — sent on per-actor streams (lazy, bidirectional)
@@ -773,8 +774,8 @@ mod tests {
     #[test]
     fn a_made_up_length_is_an_error_and_not_an_allocation() {
         for len in [1 << 40, 1 << 62, u64::MAX] {
-            // A handshake starts with the node's name. This is read before we know
-            // who is connecting, and a failed allocation aborts the process.
+            // A handshake starts with the node's name. A failed allocation would
+            // abort the process.
             let handshake = claims_a_string_of(&[0], len);
             assert!(decode_message::<ControlMessage>(&handshake).is_err());
 

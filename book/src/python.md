@@ -85,7 +85,7 @@ These are the arguments `System.clustered` takes. Only `cookie` is required.
 
 | Argument | What it's for |
 |---|---|
-| `cookie` | The cluster's shared secret. Every node needs the same one. |
+| `cookie` | The cluster's shared secret. Every node needs the same one. Make it long and random. |
 | `listen` | The address to listen on. The default is `127.0.0.1:0`, a free port that only this machine can reach. |
 | `advertise` | The address other nodes use to reach this one. Set it if you listen on `0.0.0.0`. |
 | `seeds` | Nodes to join through, as a list of `seed_addr` strings. |

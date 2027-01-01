@@ -1,5 +1,6 @@
 pub mod allowlist;
 pub mod config;
+mod cookie;
 pub mod discovery;
 pub mod error;
 pub mod framing;
@@ -846,6 +847,10 @@ async fn dial_peer(
                 tracing::info!("Connected to peer: {peer_id}");
                 // Feed back into event loop for stream-accept handling
                 let _ = connected_tx.send(ic);
+            }
+            // Somebody has to fix this one. The others may go away by themselves.
+            Err(e @ ClusterError::Refused(_)) => {
+                tracing::warn!("Can't connect to {peer_id}: {e}");
             }
             Err(e) => {
                 tracing::debug!("Failed to connect to {peer_id}: {e}");

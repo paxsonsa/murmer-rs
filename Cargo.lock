@@ -1872,6 +1872,7 @@ version = "0.7.0"
 dependencies = [
  "async-trait",
  "bincode",
+ "blake3",
  "bytes",
  "clap",
  "foca",

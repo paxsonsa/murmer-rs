@@ -10,7 +10,7 @@
 //! Peers are identified and authenticated by their iroh [`EndpointId`] (an
 //! ed25519 public key verified by iroh's TLS handshake). The zero-trust
 //! allowlist is enforced at the iroh layer via an [`AllowlistHook`] before any
-//! application bytes flow; the cookie handshake here is a secondary coarse gate.
+//! application bytes flow; the cookie is a secondary coarse gate (see `cookie.rs`).
 //!
 //! `Transport` implements the [`Net`] seam (`super::net`): all iroh stream and
 //! connection types are wrapped in the boxed [`SendHalf`]/[`RecvHalf`]/
@@ -25,8 +25,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use iroh::endpoint::{
-    Connection, ConnectionError, IdleTimeout, Incoming, QuicTransportConfig, RecvStream, VarInt,
-    presets,
+    ConnectError, ConnectingError, Connection, ConnectionError, IdleTimeout, Incoming,
+    QuicTransportConfig, RecvStream, TransportErrorCode, VarInt, presets,
 };
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr};
 use tokio::sync::{RwLock, mpsc};
@@ -36,6 +36,7 @@ use crate::instrument;
 
 use super::allowlist::Allowlist;
 use super::config::{NodeClass, NodeIdentity, TransportTuning};
+use super::cookie::Cookie;
 use super::error::ClusterError;
 use super::framing::{self, ControlMessage, FrameCodec, HandshakePayload, PROTOCOL_VERSION};
 use super::net::iroh::{IrohConnection, IrohRecv, IrohSend};
@@ -44,7 +45,7 @@ use super::net::{
 };
 
 /// ALPN identifying the murmer cluster protocol on iroh connections.
-pub const MURMER_ALPN: &[u8] = b"murmer/cluster/1";
+pub const MURMER_ALPN: &[u8] = b"murmer/cluster/2";
 
 /// How long a peer has to finish the handshake once it is connected. Keep-alives
 /// would let one that never does hold its connection open forever.
@@ -96,7 +97,7 @@ impl NodeConnection {
 pub struct Transport {
     endpoint: Endpoint,
     identity: NodeIdentity,
-    cookie: String,
+    cookie: Cookie,
     type_manifest: Vec<String>,
     node_class: NodeClass,
     node_metadata: HashMap<String, String>,
@@ -191,7 +192,7 @@ impl Transport {
         let transport = Arc::new(Self {
             endpoint,
             identity,
-            cookie,
+            cookie: Cookie::new(&cookie),
             type_manifest,
             node_class,
             node_metadata,
@@ -248,7 +249,7 @@ impl Transport {
         let transport = Arc::new(Self {
             endpoint,
             identity,
-            cookie,
+            cookie: Cookie::new(&cookie),
             type_manifest: Vec::new(),
             node_class,
             node_metadata,
@@ -279,7 +280,6 @@ impl Transport {
     fn handshake_payload(&self) -> HandshakePayload {
         HandshakePayload {
             identity: self.identity.clone(),
-            cookie: self.cookie.clone(),
             type_manifest: self.type_manifest.clone(),
             protocol_version: PROTOCOL_VERSION,
             node_class: self.node_class.clone(),
@@ -288,8 +288,8 @@ impl Transport {
         }
     }
 
-    /// Validate a peer's handshake: cookie, protocol version, and — critically —
-    /// that the identity it *claims* matches the iroh-authenticated endpoint id.
+    /// Validate a peer's handshake: protocol version, and — critically — that the
+    /// identity it *claims* matches the iroh-authenticated endpoint id.
     fn validate_handshake(
         &self,
         connection: &Connection,
@@ -314,13 +314,6 @@ impl Transport {
             connection.close(VarInt::from_u32(4), b"unexpected peer");
             return Err(ClusterError::HandshakeFailed(format!(
                 "connected to {authenticated_id}, expected {expected_id}"
-            )));
-        }
-        if peer.cookie != self.cookie {
-            connection.close(VarInt::from_u32(1), b"cookie mismatch");
-            return Err(ClusterError::NotInAllowlist(format!(
-                "{} (cookie mismatch)",
-                authenticated_id
             )));
         }
         if peer.protocol_version != PROTOCOL_VERSION {
@@ -476,18 +469,19 @@ impl Transport {
         &self,
         incoming: Incoming,
     ) -> Result<IncomingConnection, ClusterError> {
-        let connection = incoming
-            .await
-            .map_err(|e| ClusterError::Connection(e.to_string()))?;
+        let connection = incoming.await.map_err(accept_error)?;
         let remote_id = connection.remote_id();
         tracing::debug!(endpoint_id = %remote_id, "Incoming connection");
 
         let (send, peer_handshake, recv) = in_time(async {
             // Accept the first bidirectional stream — this is the control stream.
-            let (send, recv) = connection
+            let (mut send, mut recv) = connection
                 .accept_bi()
                 .await
                 .map_err(|e| ClusterError::Connection(e.to_string()))?;
+            self.cookie
+                .exchange_proofs(&connection, &mut send, &mut recv)
+                .await?;
 
             // Read peer's handshake — recv stream stays alive.
             let (peer_handshake, recv) = read_handshake(recv).await?;
@@ -597,25 +591,29 @@ impl Net for Transport {
             .endpoint
             .connect(endpoint_addr, MURMER_ALPN)
             .await
-            .map_err(|e| ClusterError::Transport(e.to_string()))?;
+            .map_err(connect_error)?;
 
         let our_handshake = self.handshake_payload();
         let frame = framing::encode_message(&ControlMessage::Handshake(our_handshake))
             .map_err(ClusterError::Serialization)?;
-        let handshake = async {
-            // Open the control stream (stream 0) and send our handshake.
-            let (mut send, recv) = connection
+        let handshake = in_time(async {
+            // Open the control stream (stream 0). The peer hears nothing about us
+            // until it has proved that it has the cookie.
+            let (mut send, mut recv) = connection
                 .open_bi()
                 .await
                 .map_err(|e| ClusterError::Connection(e.to_string()))?;
+            self.cookie
+                .exchange_proofs(&connection, &mut send, &mut recv)
+                .await?;
             send.write_all(&frame)
                 .await
                 .map_err(|e| ClusterError::Transport(e.to_string()))?;
 
             // Read the peer's handshake response — recv stream stays alive.
-            let (peer_handshake, recv) = in_time(read_handshake(recv)).await?;
+            let (peer_handshake, recv) = read_handshake(recv).await?;
             Ok((send, peer_handshake, recv))
-        };
+        });
         let (send, peer_handshake, recv) = handshake
             .await
             .map_err(|e| refusal(&connection).unwrap_or(e))?;
@@ -762,10 +760,49 @@ fn refusal(connection: &Connection) -> Option<ClusterError> {
         3 => "our key is not on its allowlist",
         _ => return None,
     };
-    Some(ClusterError::HandshakeFailed(format!(
+    Some(ClusterError::Refused(format!(
         "{} refused the connection: {why}",
         connection.remote_id()
     )))
+}
+
+/// Why dialing a peer failed.
+fn connect_error(error: ConnectError) -> ClusterError {
+    let cause = match &error {
+        ConnectError::Connection { source, .. }
+        | ConnectError::Connecting {
+            source: ConnectingError::ConnectionError { source, .. },
+            ..
+        } => Some(source),
+        _ => None,
+    };
+    other_protocol_version(cause).unwrap_or_else(|| ClusterError::Transport(error.to_string()))
+}
+
+/// Why a peer that dialed us didn't get through.
+fn accept_error(error: ConnectingError) -> ClusterError {
+    let cause = match &error {
+        ConnectingError::ConnectionError { source, .. } => Some(source),
+        _ => None,
+    };
+    other_protocol_version(cause).unwrap_or_else(|| ClusterError::Connection(error.to_string()))
+}
+
+/// Nodes agree on [`MURMER_ALPN`] during the TLS handshake. If they can't, all
+/// that TLS says is `no_application_protocol`.
+fn other_protocol_version(cause: Option<&ConnectionError>) -> Option<ClusterError> {
+    let code = match cause? {
+        ConnectionError::TransportError(error) => error.code,
+        ConnectionError::ConnectionClosed(close) => close.error_code,
+        _ => return None,
+    };
+    const NO_APPLICATION_PROTOCOL: u8 = 120;
+    (code == TransportErrorCode::crypto(NO_APPLICATION_PROTOCOL)).then(|| {
+        ClusterError::Refused(format!(
+            "the peer doesn't speak protocol version {PROTOCOL_VERSION}, \
+             so it probably runs another version of murmer"
+        ))
+    })
 }
 
 /// Fail if the peer takes longer than [`HANDSHAKE_TIMEOUT`].

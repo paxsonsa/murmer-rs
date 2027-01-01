@@ -270,7 +270,7 @@ Never `pick` from a group inside one of its own members. It can pick itself and 
 
 ## More than one node
 
-Nodes need the same cookie, which is the cluster's shared secret. Read it from the environment and never write it into the code. A new node joins through the address of a running one, which looks like `<endpoint id>@<host:port>`.
+Nodes need the same cookie, which is the cluster's shared secret. Make it long and random, read it from the environment and never write it into the code. A new node joins through the address of a running one, which looks like `<endpoint id>@<host:port>`.
 
 In Python, `system.seed_addr` gives you that address:
 
