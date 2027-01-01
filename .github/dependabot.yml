@@ -18,6 +18,9 @@ updates:
     directory: "/murmer-py"
     schedule:
       interval: "weekly"
+    # It depends on murmer by path, so Dependabot also reads murmer's manifests.
+    # Without this it edits those too, but not the Cargo.lock that goes with them.
+    versioning-strategy: lockfile-only
     cooldown:
       default-days: 7
     groups:
