@@ -26,8 +26,8 @@ tracing = "0.1"
 thiserror = "2"
 rand = "0.10"
 tracing-subscriber = "0.3"
-metrics = "0.24"
-metrics-exporter-prometheus = "0.18"
+metrics = "0.25"
+metrics-exporter-prometheus = "0.19"
 
 [workspace.package]
 version = "0.7.0"
