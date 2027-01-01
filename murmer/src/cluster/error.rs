@@ -1,5 +1,3 @@
-use std::net::SocketAddr;
-
 /// Errors that can occur in the clustering layer.
 #[derive(Debug, thiserror::Error)]
 pub enum ClusterError {
@@ -27,15 +25,10 @@ pub enum ClusterError {
     #[error("handshake failed: {0}")]
     HandshakeFailed(String),
 
-    #[error("cookie mismatch from {0}")]
-    CookieMismatch(SocketAddr),
-
-    #[error("protocol version mismatch: local={local}, remote={remote} from {addr}")]
-    ProtocolMismatch {
-        local: u32,
-        remote: u32,
-        addr: SocketAddr,
-    },
+    /// One of the two nodes won't talk to the other, because of the cookie, the
+    /// protocol version or the allowlist. Trying again won't help.
+    #[error("{0}")]
+    Refused(String),
 
     #[error("node not found: {0}")]
     NodeNotFound(String),

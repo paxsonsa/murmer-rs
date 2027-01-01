@@ -14,7 +14,7 @@ I fix security bugs in the newest release. Older versions don't get patches.
 
 There are three kinds of peers, and murmer trusts each of them differently.
 
-- **Strangers.** Someone without your cookie should only ever get their connection closed. The same goes for a key that isn't on your allowlist, if you use one. If they can crash a node or get data out of it, please report that. There is one exception I know about. If you use mDNS without an allowlist, a node can send its cookie to anyone on your network who announces the same service name.
+- **Strangers.** Someone without your cookie should only ever get their connection closed. The same goes for a key that isn't on your allowlist, if you use one. If they can crash a node or get data out of it, please report that. They can try to guess your cookie, so use a long random one.
 - **Edge clients.** They can call `Public` actors. Please report any way for them to do more than that. There is one exception I know about. A node believes a client that says it's a member, so anyone who may connect can join as one.
 - **Cluster members.** A node trusts its members. They can call every actor that isn't `Private`, and start any actor type you registered for that. That's how a cluster works, so I don't treat it as a bug.
 

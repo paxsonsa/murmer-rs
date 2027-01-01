@@ -85,7 +85,7 @@ The allowlist is murmer's zero-trust authorization layer. There are two gates a
 peer has to pass to join a cluster:
 
 1. **The cookie**, a shared secret checked during the handshake. This is a coarse
-   "are you even talking to this cluster" check. It has not changed.
+   "are you even talking to this cluster" check.
 2. **The allowlist**, a set of endpoint ids. This is the real authorization. A node
    admits a peer only if that peer's endpoint id is on its list.
 
@@ -165,11 +165,16 @@ clusters and obvious noise from getting as far as the key-level authorization. S
 it to a real secret. Treat the allowlist as the layer that decides membership, and
 the cookie as the layer that scopes which cluster a node is trying to reach.
 
-A node sends its cookie to every node it dials. With mDNS discovery, that is any
-machine on the local network that announces your service name. So in `Open` mode,
-someone on that network can get your cookie by announcing a node of their own. Use
-an allowlist if you use mDNS on a network you don't control. The node checks the
-allowlist before it sends the cookie.
+Nodes never send the cookie. When two of them connect, each one sends a hash to
+prove that it has the cookie, and that hash only works on that connection. The node
+that dials goes first, and neither says anything about itself until both hashes are
+right.
+
+Use a long random cookie, like the output of `openssl rand -hex 32`. With mDNS
+discovery, a node dials any machine on the local network that announces your service
+name. A stranger can't get the cookie that way, but they can use the hash to check
+their guesses. If you use an allowlist, a node doesn't send the hash to anyone who
+isn't on it.
 
 ## Edge clients
 

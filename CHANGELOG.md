@@ -6,7 +6,20 @@ Notes for v0.4.1 and earlier are on the [releases page](https://github.com/paxso
 
 ### Upgrading
 
+- Update all your nodes and edge clients together. They can't connect to nodes on 0.7 or older. ([#118](https://github.com/paxsonsa/murmer-rs/pull/118))
+- If you use mDNS without an allowlist on a network you share with others, change your cookie when you upgrade. Older nodes may have sent it to someone. ([#118](https://github.com/paxsonsa/murmer-rs/pull/118))
+- `HandshakePayload` doesn't have a `cookie` field anymore. ([#118](https://github.com/paxsonsa/murmer-rs/pull/118))
+- `ClusterError` has a new variant, `Refused`. I removed `CookieMismatch` and `ProtocolMismatch`, because nothing ever returned them. ([#118](https://github.com/paxsonsa/murmer-rs/pull/118))
 - murmer uses `metrics` 0.25 now. If you use the `monitor` feature and also record your own metrics with the `metrics` crate, change yours to 0.25 too. With 0.24 your code still compiles, but your own metrics are missing from the Prometheus page. ([#114](https://github.com/paxsonsa/murmer-rs/pull/114))
+
+### Fixed
+
+- When a node can't connect to another one because of the cookie, the allowlist or the protocol version, it logs a warning with the reason. It used to log that at `debug`. ([#118](https://github.com/paxsonsa/murmer-rs/pull/118))
+
+### Security
+
+- Nodes don't send the cookie anymore. They used to send it to every node they dialed. With mDNS and no allowlist, anyone on your network could announce a node and get it. Now each node proves that it has the cookie, and the proof only works on that one connection. Someone could still use a proof to check their guesses, so make your cookie long and random. See [What the cookie is still for](https://paxsonsa.github.io/murmer-rs/administration.html#what-the-cookie-is-still-for). ([#118](https://github.com/paxsonsa/murmer-rs/pull/118))
+- A node doesn't decode anything from a peer until the peer has proved that it has the cookie. ([#118](https://github.com/paxsonsa/murmer-rs/pull/118))
 
 ## 0.7.0
 
